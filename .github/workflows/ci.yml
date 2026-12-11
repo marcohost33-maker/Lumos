@@ -11,7 +11,10 @@ permissions: {}
 jobs:
   test:
     name: pytest (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # Fest auf 24.04 (2026-12-11): ubuntu-latest ist 26.04, dort liefert setup-python kein 3.9
+    # ("version '3.9' ... not found for Ubuntu 26.04"); versions-manifest hat 3.9.25 fuer 24.04.
+    # requires-python >=3.9 bleibt damit in der CI belegt.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read   # checkout only; upload-artifact uses the Actions runtime token
     strategy:
