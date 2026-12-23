@@ -65,15 +65,17 @@ def _as_local(dt: datetime) -> datetime:
     """Aware datetime -> local zone; a naive one is read as local wall time."""
     if dt.tzinfo is not None:
         return dt.astimezone(LOCAL_TZ)
-    if LOCAL_TZ is not None:
-        return dt.replace(tzinfo=LOCAL_TZ)
-    local = dt.astimezone()
-    if local.astimezone(timezone.utc).astimezone().replace(tzinfo=None) != dt:
+    local = _in_local_zone(dt)
+    if local.astimezone(timezone.utc).astimezone(LOCAL_TZ).replace(tzinfo=None) != dt:
         # Skipped by a change to summer time. Python versions disagree on
         # these; use the offset before the change, as RFC 5545 does.
-        before = (dt - timedelta(days=1)).astimezone().tzinfo
-        local = dt.replace(tzinfo=before).astimezone()
+        before = _in_local_zone(dt - timedelta(days=1)).utcoffset()
+        local = dt.replace(tzinfo=timezone(before)).astimezone(LOCAL_TZ)
     return local
+
+
+def _in_local_zone(naive: datetime) -> datetime:
+    return naive.replace(tzinfo=LOCAL_TZ) if LOCAL_TZ else naive.astimezone()
 
 
 def _ensure_aware(dt: datetime) -> datetime:

@@ -66,8 +66,7 @@ web/v1.7.1/                 # React companion (single-file; NO build)
   ├── lumos_v1.7_2026-05-20.jsx      # predecessor source
   └── README.md
 .github/workflows/
-  ├── ci.yml                # PRIMARY CI — pytest on Python 3.9–3.12 (required);
-  │                         #   Windows, macOS and Python 3.14 (not required)
+  ├── ci.yml                # PRIMARY CI — pytest on Python 3.9–3.12 (required)
   ├── encoding-guard.yml    # rejects invalid UTF-8 under .github/
   └── zizmor.yml            # workflow security audit (SHA-pinned, gates merge)
 ```

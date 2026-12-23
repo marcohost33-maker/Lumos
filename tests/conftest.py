@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -60,7 +60,11 @@ def zurich(_set_tz, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TZ", "UTC")
         time.tzset()
     else:
-        monkeypatch.setattr("lumos.reminders.LOCAL_TZ", tzstr(rule, posix_offset=False))
+        # Windows takes the zone from the system settings only. CI sets it.
+        offsets = [datetime(2026, month, 1).astimezone().utcoffset() for month in (1, 7)]
+        real = offsets == [timedelta(hours=1), timedelta(hours=2)]
+        zone = None if real else tzstr(rule, posix_offset=False)
+        monkeypatch.setattr("lumos.reminders.LOCAL_TZ", zone)
         yield
 
 
