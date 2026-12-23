@@ -1,0 +1,207 @@
+"""Backups must be complete, and a restore must never lose data."""
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+
+import pytest
+from click.testing import CliRunner
+
+import lumos.storage as storage_module
+from lumos import Lumos, StorageError
+from lumos.cli import main
+from lumos.storage import SCHEMA_VERSION, Storage
+
+V1_SCHEMA = """
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE reminders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
+        due_at TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT,
+        recurring TEXT, notes TEXT);
+    INSERT INTO meta VALUES ('schema_version', '1');
+    INSERT INTO reminders (text, due_at, created_at, recurring) VALUES
+        ('old', '2026-01-31T08:00:00+00:00', '2026-01-01T00:00:00+00:00', 'monthly');
+"""
+
+
+def _sqlite(path, script):
+    conn = sqlite3.connect(path)
+    conn.executescript(script)
+    conn.close()
+    return path
+
+
+def _texts(app):
+    return {r.text for r in app.reminders.list()}
+
+
+@pytest.fixture
+def backup(app, tmp_path):
+    app.reminders.add("from backup", when="in 1 hour")
+    path = app.storage.write_backup(tmp_path / "b.db")
+    app.reminders.add("newer", when="in 1 hour")
+    return path
+
+
+def test_backup_contains_changes_another_reader_keeps_in_the_wal(app, tmp_path):
+    app.reminders.add("old", when="in 1 hour")
+    reader = sqlite3.connect(app.config.db_path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM reminders").fetchall()
+    app.reminders.add("new", when="in 1 hour")
+    path = app.storage.write_backup(tmp_path / "b.db")
+    reader.close()
+
+    copy = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+    assert {t for (t,) in copy.execute("SELECT text FROM reminders")} == {"old", "new"}
+    copy.close()
+    assert [p.name for p in tmp_path.glob("b.db*")] == ["b.db"]  # self-contained
+
+
+def test_backup_does_not_overwrite(app, backup):
+    before = backup.read_bytes()
+    with pytest.raises(StorageError, match="already exists"):
+        app.storage.write_backup(backup)
+    assert backup.read_bytes() == before
+
+
+def test_restore_replaces_data_and_keeps_a_copy(app, backup):
+    safety_copy = app.restore_from_file(backup)
+    assert _texts(app) == {"from backup"}
+    assert app.storage.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    app.restore_from_file(safety_copy)  # and back again
+    assert _texts(app) == {"from backup", "newer"}
+
+
+def test_restore_reaches_other_open_connections(app, config, backup):
+    with Lumos(config=config) as other:
+        assert len(_texts(other)) == 2
+        app.restore_from_file(backup)
+        assert _texts(other) == {"from backup"}
+    with Lumos(config=config) as later:
+        assert _texts(later) == {"from backup"}
+
+
+def test_restore_gives_up_on_a_locked_database(app, config, backup, monkeypatch):
+    copy = storage_module._copy_database
+    monkeypatch.setattr(
+        storage_module, "_copy_database", lambda s, d: copy(s, d, timeout=0.2)
+    )
+    app.storage.conn.execute("PRAGMA busy_timeout = 50")
+    writer = sqlite3.connect(config.db_path, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(StorageError, match="in use"):
+            app.restore_from_file(backup)
+    finally:
+        writer.close()
+    assert _texts(app) == {"from backup", "newer"}
+
+
+def _junk(path):
+    path.write_bytes(b"not a database, just some text " * 200)
+
+
+def _truncated(path):
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+
+
+def _foreign(path):
+    path.unlink()
+    _sqlite(path, "CREATE TABLE other (x); INSERT INTO other VALUES (1);")
+
+
+def _newer(path):
+    _sqlite(path, "UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+
+
+@pytest.mark.parametrize(
+    "spoil", [_junk, _truncated, _foreign, _newer, lambda p: p.write_bytes(b""),
+              lambda p: p.unlink()]
+)
+def test_unusable_backup_changes_nothing(app, config, backup, spoil):
+    spoil(backup)
+    with pytest.raises(StorageError):
+        app.restore_from_file(backup)
+    assert _texts(app) == {"from backup", "newer"}
+    assert not (config.home / "backups").exists()
+
+
+def test_restore_accepts_backups_of_the_previous_schema(app, tmp_path):
+    app.restore_from_file(_sqlite(tmp_path / "v1.db", V1_SCHEMA))
+    assert _texts(app) == {"old"}
+    app.tasks.add("p", "works")
+    assert app.events.verify().ok
+
+
+def test_upgrade_keeps_reminders_and_sets_the_series_start(tmp_path):
+    s = Storage(_sqlite(tmp_path / "v1.db", V1_SCHEMA))
+    row = s.conn.execute("SELECT * FROM reminders").fetchone()
+    assert row["text"] == "old" and row["anchor_at"] == row["due_at"]
+    s.close()
+
+
+def test_failed_upgrade_leaves_the_old_version(tmp_path, monkeypatch):
+    path = _sqlite(tmp_path / "v1.db", V1_SCHEMA)
+    broken = (storage_module._MIGRATIONS[0],
+              (*storage_module._MIGRATIONS[1], "THIS IS NOT SQL"))
+    with monkeypatch.context() as m:
+        m.setattr(storage_module, "_MIGRATIONS", broken)
+        with pytest.raises(StorageError):
+            Storage(path)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT value FROM meta").fetchone() == ("1",)
+    assert "anchor_at" not in [r[1] for r in conn.execute("PRAGMA table_info(reminders)")]
+    conn.close()
+    Storage(path).close()  # and a later upgrade succeeds
+
+
+def test_newer_database_is_refused_and_untouched(config):
+    Lumos(config=config).close()
+    _sqlite(config.db_path, "UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    result = CliRunner().invoke(main, ["--home", str(config.home), "status"])
+    assert result.exit_code == 1
+    assert f"up to {SCHEMA_VERSION}" in result.output and "Traceback" not in result.output
+
+
+def test_damaged_database_is_reported_and_restorable(config, tmp_path):
+    with Lumos(config=config) as app:
+        app.reminders.add("kept", when="in 1 hour")
+        backup = app.storage.write_backup(tmp_path / "b.db")
+    _junk(config.db_path)
+    run = lambda *a: CliRunner().invoke(main, ["--home", str(config.home), *a])  # noqa: E731
+    result = run("status")
+    assert result.exit_code == 1 and "lumos restore" in result.output
+    config.db_path.rename(tmp_path / "damaged.db")
+    assert run("restore", "--file", str(backup), "--yes").exit_code == 0
+    assert "kept" in run("remind", "list").output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_new_data_is_private_and_existing_permissions_are_kept(config, tmp_path):
+    mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
+    with Lumos(config=config) as app:
+        app.reminders.add("x", when="in 1 hour")
+        assert mode(config.home) == 0o700
+        for name in ("lumos.db", "lumos.db-wal", "lumos.db-shm"):
+            assert mode(config.home / name) == 0o600
+        assert mode(app.storage.write_backup(tmp_path / "b.db")) == 0o600
+    config.home.chmod(0o750)
+    Lumos(config=config).close()
+    assert mode(config.home) == 0o750
+
+
+def test_cli_backup_and_restore_with_a_local_file(app, tmp_path):
+    app.reminders.add("one", when="in 1 hour")
+    path = str(tmp_path / "x.db")
+    run = lambda *a: CliRunner().invoke(main, list(a))  # noqa: E731
+    assert run("backup", "--file", path).exit_code == 0
+    assert run("backup", "--file", path).exit_code == 1
+    app.reminders.add("two", when="in 1 hour")
+    result = run("restore", "--file", path, "--yes")
+    assert result.exit_code == 0 and "before-restore-" in result.output
+    assert _texts(app) == {"one"}
+    assert run("restore", "--yes").exit_code == 2
+    assert run("backup", "--file", path, "--keep", "3").exit_code == 2

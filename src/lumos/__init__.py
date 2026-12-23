@@ -4,18 +4,24 @@ Public surface:
     Lumos          — application facade
     Reminder       — reminder data class
     ReminderService — reminders backend
+    Task           — task data class
+    TaskService    — tasks grouped by project
     DriveClient    — Google Drive helper
     Config         — paths and user configuration
 """
 from __future__ import annotations
 
+import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from .config import Config
+from .events import EventLog
 from .reminders import Reminder, ReminderService
-from .storage import Storage
+from .storage import Storage, StorageError, open_backup
+from .tasks import Task, TaskService
 
 __all__ = [
     "Lumos",
@@ -23,13 +29,17 @@ __all__ = [
     "Reminder",
     "ReminderService",
     "Storage",
+    "StorageError",
+    "Task",
+    "TaskService",
     "DriveClient",
     "__version__",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 _BACKUP_FOLDER_NAME = "Lumos Backups"
+_BACKUP_NAME_RE = re.compile(r"lumos-\d{8}T\d{6}Z\.db")
 
 
 class Lumos:
@@ -40,6 +50,8 @@ class Lumos:
         self.config.ensure_dirs()
         self.storage = Storage(self.config.db_path)
         self.reminders = ReminderService(self.storage)
+        self.tasks = TaskService(self.storage)
+        self.events = EventLog(self.storage)
 
     @property
     def drive(self):
@@ -62,8 +74,25 @@ class Lumos:
         self.close()
 
     # ------------------------------------------------------------------ #
-    # Backup / restore — bridges reminders + Drive
+    # Backup / restore
     # ------------------------------------------------------------------ #
+
+    def restore_from_file(self, path: str | Path) -> Path:
+        """Replace all local data with the backup at ``path``.
+
+        The backup is checked first; an unusable one changes nothing.
+        Returns the copy of the previous data, kept under ``backups/``.
+        """
+        with open_backup(path):
+            pass
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        safety_copy = self.storage.write_backup(
+            self.config.home / "backups" / f"before-restore-{ts}.db"
+        )
+        self.storage.replace_with(path)
+        with self.storage.transaction() as cur:
+            self.events.append(cur, "restored", "database", None)
+        return safety_copy
 
     def backup_to_drive(
         self,
@@ -84,22 +113,19 @@ class Lumos:
         if keep is not None and keep < 1:
             raise ValueError("keep must be >= 1")
 
-        # Ensure on-disk DB reflects in-memory writes (WAL checkpoint).
-        try:
-            self.storage.conn.execute("PRAGMA wal_checkpoint(FULL);")
-        except Exception:
-            pass
-
-        if folder_id is None:
-            folder_id = self._ensure_backup_folder()
-
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        meta = self.drive.upload(
-            self.config.db_path,
-            folder_id=folder_id,
-            name=f"lumos-{ts}.db",
-            mime_type="application/x-sqlite3",
-        )
+        with tempfile.TemporaryDirectory(prefix="lumos-") as tmp:
+            # Upload a snapshot, not the live file: recent changes may still
+            # be in its WAL.
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            snapshot = self.storage.write_backup(Path(tmp) / f"lumos-{ts}.db")
+            if folder_id is None:
+                folder_id = self._ensure_backup_folder()
+            meta = self.drive.upload(
+                snapshot,
+                folder_id=folder_id,
+                name=snapshot.name,
+                mime_type="application/x-sqlite3",
+            )
 
         if keep is not None:
             self._prune_backups(folder_id, keep=keep)
@@ -123,6 +149,8 @@ class Lumos:
             ),
             fields="id, name, createdTime, modifiedTime",
         )
+        # The query matches substrings; only touch names we generate ourselves.
+        files = [f for f in files if _BACKUP_NAME_RE.fullmatch(f.get("name", ""))]
         # Drive returns no guaranteed order; sort newest-first.
         files.sort(
             key=lambda f: (f.get("modifiedTime") or f.get("createdTime") or ""),
@@ -142,28 +170,17 @@ class Lumos:
         return deleted
 
     def restore_from_drive(self, file_id: str) -> Path:
-        """Download a backup from Drive and replace the local DB.
+        """Replace all local data with a backup from Drive.
 
-        Closes the active storage connection, downloads to ``db_path``
-        atomically, then reopens. Returns the DB path.
+        See :meth:`restore_from_file`, also for the return value.
         """
         if not file_id:
             raise ValueError("file_id must not be empty")
 
-        tmp = self.config.db_path.with_suffix(".db.restore-tmp")
-        self.drive.download(file_id, tmp)
-
-        # Swap atomically: close current conn, replace file, reopen.
-        self.storage.close()
-        # Best-effort cleanup of WAL sidecars — they belong to the old DB.
-        for sfx in (".wal", ".shm"):
-            sidecar = self.config.db_path.with_suffix(self.config.db_path.suffix + sfx)
-            if sidecar.exists():
-                sidecar.unlink()
-        tmp.replace(self.config.db_path)
-        self.storage = Storage(self.config.db_path)
-        self.reminders = ReminderService(self.storage)
-        return self.config.db_path
+        with tempfile.TemporaryDirectory(prefix="lumos-") as tmp:
+            download = Path(tmp) / "download.db"
+            self.drive.download(file_id, download)
+            return self.restore_from_file(download)
 
     def _ensure_backup_folder(self) -> str:
         existing = self.drive.list_files(

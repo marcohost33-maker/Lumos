@@ -38,25 +38,28 @@ priority_when_in_conflict: 1
 - **Visibility:** **PUBLIC** — `marcohost33-maker/Lumos` is one of several public
   Coworkerz repos. Treat everything here as world-readable (see §Don't).
 - **KANON anchor:** `APP-LUMOS` in the internal app registry (not public).
-- **Versions (dual, intentional — not a bug):** CLI `pyproject.version = 0.1.0`;
+- **Versions (dual, intentional — not a bug):** CLI `pyproject.version = 0.2.0`;
   web companion `v1.7.1`. The git-tag lineage and the package version need not
   match; do not "fix" one to the other.
 
 ## Repository layout
 
 ```
-pyproject.toml              # Python package metadata (name=lumos, v0.1.0, MIT)
+pyproject.toml              # Python package metadata (name=lumos, v0.2.0, MIT)
 src/lumos/                  # PRIMARY package
   ├── __init__.py           # public API: Lumos, Reminder, DriveClient
   ├── __main__.py           # `python -m lumos`
   ├── cli.py                # `lumos` command (entry point: lumos.cli:main)
   ├── config.py             # paths & user config (~/.lumos/)
   ├── storage.py            # SQLite backend (WAL, synchronous=NORMAL)
+  ├── events.py             # hash-chained change log (never user content)
   ├── reminders.py          # Reminder model + ReminderService
+  ├── tasks.py              # Task model + TaskService, recovery view
+  ├── export.py             # JSON / Markdown / iCalendar
   └── drive.py              # DriveClient (Google Drive, drive.file scope)
 tests/                      # pytest suite — no network required
   ├── conftest.py
-  └── test_{cli,config,drive,facade,reminders,storage}.py
+  └── test_{backup,cli,config,drive,events,export,facade,reminders,storage,tasks,time}.py
 web/v1.7.1/                 # React companion (single-file; NO build)
   ├── Lumos-v1.7.1-standalone.html   # prebuilt bundle (~230 KB)
   ├── lumos_v1.7.1_2026-05-20.jsx    # source (~95 KB)

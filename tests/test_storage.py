@@ -1,3 +1,7 @@
+import sqlite3
+
+import pytest
+
 from lumos.storage import SCHEMA_VERSION, Storage
 
 
@@ -55,4 +59,17 @@ def test_pragmas_are_applied(tmp_path):
         fk = s.conn.execute("PRAGMA foreign_keys").fetchone()[0]
         assert fk == 1
     finally:
+        s.close()
+
+
+def test_transaction_holds_the_write_lock_from_the_start(tmp_path):
+    """What a transaction read must still be true when it writes."""
+    s = Storage(tmp_path / "l.db")
+    other = sqlite3.connect(tmp_path / "l.db", isolation_level=None, timeout=0)
+    try:
+        with s.transaction():
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("DELETE FROM reminders")
+    finally:
+        other.close()
         s.close()

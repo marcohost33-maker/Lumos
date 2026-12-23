@@ -48,4 +48,6 @@ class Config:
         )
 
     def ensure_dirs(self) -> None:
-        self.home.mkdir(parents=True, exist_ok=True)
+        # Reminders are personal: a directory we create is private to the user.
+        # An existing one keeps the permissions its owner chose.
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
