@@ -52,7 +52,8 @@ Changed:
 
 ### CI
 - The tests also run on Windows, macOS and Python 3.14, against the built package.
-- Dependabot rejected its configuration (two groups without a match rule) and never ran.
+- Dependabot rejected its configuration (two groups without a match rule) and never ran. Fixed,
+  and the npm part is gone: there is no `package.json` to update.
 
 ### Fixed
 - Tests are timezone-independent on every OS. The `_set_tz` fixture relied on
