@@ -6,6 +6,51 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Python package 0.2.0
+
+The database moves to schema 2 on first use. The previous state is kept under
+`~/.lumos/backups/`.
+
+Fixed:
+- Dates on the other side of a daylight-saving change were one hour off (entering
+  `2026-06-01 09:00` in winter gave 10:00), and repeating reminders moved by an hour at each
+  change. Both now keep local time.
+- Monthly reminders on day 29-31 stayed on the 28th after February. They now return to their day.
+- `2026-06-01` without a time took the current time of day instead of 09:00, and `9am` kept the
+  current minutes. `01.06.2026` was read as 6 January; it is 1 June.
+- Snoozing a repeating reminder shifted all later ones. It now moves only the current one.
+- Restoring an unusable file destroyed the local database, and any other SQLite file was accepted
+  as an empty backup. Backups are now checked first, and the previous data is kept as a copy.
+- Restoring had no effect while another process used the database, and a backup could miss the
+  newest changes. Both now use SQLite's online backup.
+- Numbers without a clear meaning were guessed: `friday 10.30` was the 10th, `24 Dec 18` a day in
+  2018. They are now rejected, and `tomorrow at 9` is 09:00. An unknown time zone (`09:00 EST`)
+  was ignored and `UTC+2` read as `UTC-2`. A date in the past gives a note.
+- SQLite up to 3.51.2 can lose data in WAL mode when two processes write at the same moment.
+  Lumos now uses WAL only with a fixed SQLite (3.51.3, 3.50.7, 3.44.6 or later) and a rollback
+  journal otherwise.
+- Redirected output no longer fails on Windows when it contains `✓` or other scripts.
+- `backup --keep` could delete files in the backup folder that merely had `lumos-` in their name.
+- `drive auth --headless` always failed, because the Google library dropped the console flow.
+- Impossible durations (`in 99999999999 days`, a negative snooze) are rejected, and a damaged,
+  locked or newer database gives a message instead of a traceback.
+
+Added:
+- Tasks by project (`lumos task`), `lumos agenda` and `lumos recover PROJECT`.
+- `lumos export` as JSON, Markdown or iCalendar.
+- `lumos log`: a hash-chained record of changes that holds no reminder or task text.
+- `lumos backup --file` and `lumos restore --file` for local backups.
+
+Changed:
+- `Lumos.restore_from_drive()` returns the path of the copy of the previous data, no longer the
+  database path.
+- New data directories and databases are readable by their owner only, and backups no longer
+  contain remains of deleted reminders.
+
+### CI
+- The tests also run on Windows, macOS and Python 3.14, against the built package.
+- Dependabot rejected its configuration (two groups without a match rule) and never ran.
+
 ### Fixed
 - Tests are timezone-independent on every OS. The `_set_tz` fixture relied on
   `TZ` + `time.tzset()`, which does not exist on Windows, so five reminder tests failed on

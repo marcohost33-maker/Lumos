@@ -1,6 +1,6 @@
 # Lumos
 
-A small personal assistant with **reminders** and **Google Drive** sync,
+A small personal assistant with **reminders**, **tasks** and **Google Drive** sync,
 exposed as a Python library and a `lumos` CLI.
 
 > *"Lumos!"* — turn the lights on for what you need to remember and
@@ -10,20 +10,35 @@ exposed as a Python library and a `lumos` CLI.
 
 - **Reminders** — create, list, snooze, complete, update and delete
   reminders with natural-language parsing for due dates (`"tomorrow 9am"`,
-  `"in 2 hours"`, `"2026-06-01 14:00"`).
+  `"in 2 hours"`, `"2026-06-01 14:00"`, `"01.06.2026 14:00"`). A date
+  without a time means 09:00.
 - **Recurring reminders** — `daily`, `weekly`, `monthly`. Monthly clamps
-  to month-end (Jan 31 → Feb 28). Completing rolls forward.
+  to month-end (Jan 31 → Feb 28 → Mar 31). Completing rolls forward, and
+  09:00 stays 09:00 when daylight saving starts or ends.
+- **Tasks by project** — status, priority, due date and "after task N".
+  `lumos agenda` shows what is due, `lumos recover PROJECT` where a project
+  stands and what to do next.
+- **Export** — JSON, Markdown, or an `.ics` file for your calendar.
+- **Change log** — every change is recorded in a hash chain, without the
+  text of your reminders or tasks (`lumos log verify`).
 - **Persistent storage** — local SQLite database under `~/.lumos/`,
   configured with WAL + `synchronous=NORMAL` for a good durability /
-  performance tradeoff.
+  performance tradeoff: after a power loss the last change may be missing,
+  but the database stays intact. SQLite releases with the
+  [WAL-reset bug](https://www.sqlite.org/wal.html) use a rollback journal
+  with `synchronous=FULL` instead.
 - **Google Drive integration** — list, upload, download (with native
   Google Workspace export), delete and search files. Uses the **narrow
   `drive.file` scope** so Lumos only ever sees its own files. OAuth
   tokens are cached locally with a **0600 atomic write**. All API calls
   retry transient errors (429 / 5xx) with **exponential backoff + jitter**.
-- **Backup / restore** — one command to push your reminders DB to Drive
-  and restore from there (`lumos backup` / `lumos restore`), with
-  optional retention (`--keep N`).
+- **Backup / restore** — one command to push your database to Drive or a
+  local file and restore from there (`lumos backup` / `lumos restore`), with
+  optional retention (`--keep N`). A backup is checked before it replaces
+  anything, and the previous data is kept under `~/.lumos/backups/`. The
+  same happens before an update changes the database. Delete these copies
+  when you no longer need them: they still contain what you deleted since,
+  and restoring one brings it back.
 - **Offline-friendly** — every Drive operation is wrapped in a clean
   `DriveClient` abstraction; tests run without network access.
 
@@ -51,6 +66,17 @@ lumos remind snooze 2 --minutes 30
 lumos remind delete 3
 lumos status                     # one-line summary
 
+# Tasks
+lumos task add Website "Write text" --when "tomorrow 18:00" --priority high
+lumos task add Website "Publish" --after 1
+lumos task move 1 active         # inbox, planned, active, waiting, review,
+                                 # done, rejected, superseded
+lumos agenda                     # due today, plus the next step per project
+lumos recover Website            # status, blockers, next step
+
+# Export
+lumos export --format ics --out lumos.ics
+
 # Google Drive
 lumos drive auth                 # one-time OAuth flow
 lumos drive list --query "name contains 'report'"
@@ -61,7 +87,41 @@ lumos drive download <file-id> --out ./notes.md
 lumos backup                     # uploads to a 'Lumos Backups' folder
 lumos backup --keep 7            # keep only the 7 most recent backups
 lumos restore <file-id>          # replaces local DB with that backup
+lumos backup --file ./lumos.db   # the same without Drive
+lumos restore --file ./lumos.db
 ```
+
+### Project status
+
+`lumos recover` reports the first of these that applies:
+
+| Status | Meaning |
+|---|---|
+| red | a task is overdue |
+| blue | nothing can be done right now, or no change for 14 days |
+| yellow | a task is blocked, waiting, or due within 48 hours and not yet in review |
+| green | none of the above |
+| done | no open tasks |
+
+### Calendar export
+
+The `.ics` file is a snapshot: import it again after changes. Events keep
+their ids, so calendars that match on them update instead of duplicating.
+Repeating reminders use local time without a time zone and follow the
+calendar's own zone.
+
+### What the change log can prove
+
+`lumos log verify` detects entries that were edited or removed from the
+middle. It cannot detect entries cut off the end, or a chain that was
+recomputed completely, unless you compare with a head noted elsewhere:
+`lumos log verify --expect <hash>`.
+
+### Signing in without a browser
+
+`lumos drive auth --headless` prints the sign-in URL and waits on port 8765.
+On a remote machine, forward that port first:
+`ssh -L 8765:localhost:8765 <host>`.
 
 ### Drive scope note
 
@@ -109,7 +169,7 @@ Lumos has two version lines on purpose:
   companion's version line. `v1.7.1` is the web companion release;
   `v1.7.2` is a CI and security hardening of the repository with no
   user-facing change (see `CHANGELOG.md`).
-- **The Python package** has its own version, currently `0.1.0`
+- **The Python package** has its own version, currently `0.2.0`
   (`pyproject.toml`, `lumos.__version__`).
 
 The numbers are not meant to match.
@@ -121,7 +181,10 @@ src/lumos/
   __init__.py        # public API: Lumos, Reminder, DriveClient
   config.py          # paths & user config
   storage.py         # SQLite backend
+  events.py          # hash-chained change log
   reminders.py       # Reminder model + ReminderService
+  tasks.py           # Task model + TaskService, recovery view
+  export.py          # JSON, Markdown, iCalendar
   drive.py           # DriveClient (Google Drive)
   cli.py             # `lumos` command
 tests/               # pytest suite (no network required)

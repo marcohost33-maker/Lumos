@@ -6,7 +6,7 @@ from freezegun import freeze_time
 from lumos.reminders import (
     Reminder,
     ReminderService,
-    _add_recurrence,
+    next_occurrence,
     _last_day_of_month,
     parse_when,
 )
@@ -73,26 +73,26 @@ def test_parse_when_rejects_garbage():
 # Recurrence helpers
 # --------------------------------------------------------------------------- #
 
-def test_add_recurrence_daily():
+def test_next_occurrence_daily():
     base = datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc)
-    assert _add_recurrence(base, "daily") == base + timedelta(days=1)
+    assert next_occurrence(base, "daily", base) == base + timedelta(days=1)
 
 
-def test_add_recurrence_weekly():
+def test_next_occurrence_weekly():
     base = datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc)
-    assert _add_recurrence(base, "weekly") == base + timedelta(weeks=1)
+    assert next_occurrence(base, "weekly", base) == base + timedelta(weeks=1)
 
 
-def test_add_recurrence_monthly_clamps_day():
+def test_next_occurrence_monthly_clamps_day():
     base = datetime(2026, 1, 31, 8, 0, tzinfo=timezone.utc)
-    nxt = _add_recurrence(base, "monthly")
+    nxt = next_occurrence(base, "monthly", base)
     assert nxt.year == 2026 and nxt.month == 2
     assert nxt.day == 28  # Feb 2026
 
 
-def test_add_recurrence_monthly_year_rolls_over():
+def test_next_occurrence_monthly_year_rolls_over():
     base = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
-    nxt = _add_recurrence(base, "monthly")
+    nxt = next_occurrence(base, "monthly", base)
     assert nxt.year == 2027 and nxt.month == 1 and nxt.day == 5
 
 

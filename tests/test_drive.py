@@ -604,3 +604,37 @@ def test_download_chunk_size_is_multiple_of_256kib():
 
 def test_resumable_threshold_is_reasonable():
     assert 1024 * 1024 <= RESUMABLE_THRESHOLD <= 100 * 1024 * 1024
+
+
+@pytest.mark.parametrize("headless", [False, True])
+def test_authenticate_uses_the_local_server_flow(config, monkeypatch, headless):
+    """``run_console()`` no longer exists in google-auth-oauthlib."""
+    calls = []
+
+    class Flow:  # deliberately offers only what the current library offers
+        @classmethod
+        def from_client_secrets_file(cls, path, scopes):
+            return cls()
+
+        def run_local_server(self, *, port, open_browser):
+            calls.append((port, open_browser))
+            return types.SimpleNamespace(valid=True, to_json=lambda: "{}")
+
+    for name, attrs in {
+        "google.auth.transport.requests": {"Request": object},
+        "google.oauth2.credentials": {"Credentials": object},
+        "google_auth_oauthlib.flow": {"InstalledAppFlow": Flow},
+        "googleapiclient.discovery": {"build": lambda *a, **k: object()},
+    }.items():
+        module = types.ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+        parts = name.split(".")
+        for i in range(1, len(parts)):
+            parent = ".".join(parts[:i])
+            monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
+
+    config.ensure_dirs()
+    config.credentials_path.write_text("{}")
+    DriveClient(config).authenticate(headless=headless)
+    assert calls == [(8765, False) if headless else (0, True)]

@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from datetime import datetime
 from typing import Optional
 
 import click
 
 from . import Lumos, __version__
 from .config import Config
-from .reminders import Reminder
+from .export import FORMATS, export, write_file
+from .reminders import Reminder, _as_local, _ensure_aware, _local_midnight, _now_utc
+from .storage import StorageError
+from .tasks import OPEN_STATUSES, PRIORITIES, STATUSES, Task
 
 
 # --------------------------------------------------------------------------- #
@@ -20,10 +25,46 @@ def _app(ctx: click.Context) -> Lumos:
     return ctx.obj["app"]
 
 
+def _message(e: Exception) -> str:
+    return str(e.args[0]) if e.args else str(e)  # str(KeyError) adds quotes
+
+
 def _print_reminder(r: Reminder) -> None:
     click.echo(str(r))
     if r.notes:
         click.echo(f"      notes: {r.notes}")
+
+
+def _local(dt: datetime) -> str:
+    return f"{_as_local(dt):%Y-%m-%d %H:%M}"
+
+
+def _warn_if_past(due_at: Optional[datetime]) -> None:
+    if due_at and due_at <= _now_utc():
+        click.echo("Note: this date is in the past.", err=True)
+
+
+def _format_task(t: Task) -> str:
+    details = [t.status]
+    if t.priority != 2:
+        details.append(PRIORITIES[t.priority])
+    if t.due_at:
+        details.append(f"due {_local(t.due_at)}")
+    if t.blocked_by:
+        details.append(f"after #{t.blocked_by}")
+    return f"#{t.id} {t.project}: {t.title} ({', '.join(details)})"
+
+
+class _Main(click.Group):
+    """Report database problems as a message instead of a traceback."""
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except (StorageError, sqlite3.DatabaseError) as e:
+            raise click.ClickException(str(e)) from e
+        except OverflowError as e:  # an id beyond SQLite's 64 bits
+            raise click.ClickException("number too large") from e
 
 
 def _format_drive_file(f: dict) -> str:
@@ -40,7 +81,7 @@ def _format_drive_file(f: dict) -> str:
 # Root command
 # --------------------------------------------------------------------------- #
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.group(cls=_Main, context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
     "--home",
     type=click.Path(file_okay=False, path_type=str),
@@ -50,7 +91,10 @@ def _format_drive_file(f: dict) -> str:
 @click.version_option(__version__, prog_name="lumos")
 @click.pass_context
 def main(ctx: click.Context, home: Optional[str]) -> None:
-    """Lumos — reminders & Google Drive sync."""
+    """Lumos — reminders, tasks & Google Drive sync."""
+    # Redirected output on Windows often cannot encode "✓" or other scripts.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     config = Config.for_home(home) if home else Config.default()
     app = Lumos(config=config)
     ctx.obj = {"app": app}
@@ -93,6 +137,7 @@ def remind_add(
         raise click.ClickException(str(e))
     click.echo(f"Added reminder #{r.id}.")
     _print_reminder(r)
+    _warn_if_past(r.due_at)
 
 
 @remind_group.command("list")
@@ -214,18 +259,8 @@ def remind_next(ctx: click.Context) -> None:
 @click.pass_context
 def remind_today(ctx: click.Context, show_all: bool) -> None:
     """List reminders due before tomorrow (local time)."""
-    from datetime import datetime, time, timedelta, timezone
-
-    from .reminders import _as_local
-
-    now_local = _as_local(datetime.now(timezone.utc))
-    tomorrow_start_local = (
-        (now_local + timedelta(days=1))
-        .replace(hour=0, minute=0, second=0, microsecond=0)
-    )
-    tomorrow_utc = tomorrow_start_local.astimezone(timezone.utc)
     items = _app(ctx).reminders.in_window(
-        before=tomorrow_utc, include_completed=show_all
+        before=_local_midnight(_now_utc(), days=1), include_completed=show_all
     )
     if not items:
         click.echo("Nothing due today.")
@@ -283,6 +318,228 @@ def remind_update(
 
 
 # --------------------------------------------------------------------------- #
+# Tasks
+# --------------------------------------------------------------------------- #
+
+_PRIORITY = click.Choice(list(PRIORITIES.values()))
+_PRIORITY_VALUES = {name: value for value, name in PRIORITIES.items()}
+
+
+@main.group("task", help="Manage tasks, grouped by project.")
+def task_group() -> None:
+    pass
+
+
+@task_group.command("add")
+@click.argument("project")
+@click.argument("title")
+@click.option("--status", "-s", type=click.Choice(OPEN_STATUSES), default="inbox")
+@click.option("--priority", "-p", type=_PRIORITY, default="normal")
+@click.option("--when", "-w", default=None, help="Due date, e.g. 'tomorrow 9am'.")
+@click.option("--after", type=int, default=None, help="Id of the task to finish first.")
+@click.option("--notes", "-n", default=None)
+@click.pass_context
+def task_add(ctx, project, title, status, priority, when, after, notes) -> None:
+    """Add a task to a project."""
+    try:
+        t = _app(ctx).tasks.add(
+            project, title, status=status, priority=_PRIORITY_VALUES[priority],
+            when=when, blocked_by=after, notes=notes,
+        )
+    except (KeyError, ValueError) as e:
+        raise click.ClickException(_message(e))
+    click.echo(f"Added {_format_task(t)}")
+    _warn_if_past(t.due_at)
+
+
+@task_group.command("list")
+@click.option("--project", default=None)
+@click.option("--all", "show_all", is_flag=True, help="Include closed tasks.")
+@click.pass_context
+def task_list(ctx, project, show_all) -> None:
+    """List tasks."""
+    tasks = _app(ctx).tasks.list(project=project, include_closed=show_all)
+    if not tasks:
+        click.echo("No tasks.")
+    for t in tasks:
+        click.echo(_format_task(t))
+        if t.notes:
+            click.echo(f"      notes: {t.notes}")
+
+
+@task_group.command("move")
+@click.argument("task_id", type=int)
+@click.argument("status", type=click.Choice(STATUSES))
+@click.pass_context
+def task_move(ctx, task_id, status) -> None:
+    """Set a task's status."""
+    try:
+        t = _app(ctx).tasks.move(task_id, status)
+    except (KeyError, ValueError) as e:
+        raise click.ClickException(_message(e))
+    click.echo(_format_task(t))
+
+
+@task_group.command("reopen")
+@click.argument("task_id", type=int)
+@click.pass_context
+def task_reopen(ctx, task_id) -> None:
+    """Put a closed task back to 'planned'."""
+    try:
+        t = _app(ctx).tasks.reopen(task_id)
+    except (KeyError, ValueError) as e:
+        raise click.ClickException(_message(e))
+    click.echo(_format_task(t))
+
+
+@task_group.command("update")
+@click.argument("task_id", type=int)
+@click.option("--project", default=None)
+@click.option("--title", "-t", default=None)
+@click.option("--priority", "-p", type=_PRIORITY, default=None)
+@click.option("--when", "-w", default=None, help="New due date, or 'none'.")
+@click.option("--after", default=None, help="Id of the task to finish first, or 'none'.")
+@click.option("--notes", "-n", default=None, help="Replace notes ('' removes them).")
+@click.pass_context
+def task_update(ctx, task_id, project, title, priority, when, after, notes) -> None:
+    """Change fields of a task."""
+    changes: dict = {"project": project, "title": title}
+    if priority is not None:
+        changes["priority"] = _PRIORITY_VALUES[priority]
+    if when is not None:
+        changes["when"] = None if when == "none" else when
+    if notes is not None:
+        changes["notes"] = notes or None
+    try:
+        if after is not None:
+            changes["blocked_by"] = None if after == "none" else int(after)
+        t = _app(ctx).tasks.update(task_id, **changes)
+    except (KeyError, ValueError) as e:
+        raise click.ClickException(_message(e))
+    click.echo(_format_task(t))
+
+
+@task_group.command("delete")
+@click.argument("task_id", type=int)
+@click.pass_context
+def task_delete(ctx, task_id) -> None:
+    """Delete a task."""
+    try:
+        _app(ctx).tasks.delete(task_id)
+    except (KeyError, ValueError) as e:
+        raise click.ClickException(_message(e))
+    click.echo(f"Deleted #{task_id}.")
+
+
+@main.command("agenda")
+@click.option("--days", type=click.IntRange(1, 366), default=1, help="Days to cover.")
+@click.pass_context
+def agenda_cmd(ctx, days) -> None:
+    """Show what is due today (or in the next N days), and next steps."""
+    app = _app(ctx)
+    end = _ensure_aware(_local_midnight(_now_utc(), days=days))
+    reminders = app.reminders.in_window(before=end)
+    tasks = app.tasks.due_before(end)
+    steps = [project.next_step for project in app.tasks.recover_all()]
+    steps = [t for t in steps if t is not None and t not in tasks]
+    for heading, lines in (
+        ("Reminders", [str(r) for r in reminders]),
+        ("Tasks due", [_format_task(t) for t in tasks]),
+        ("Next steps", [_format_task(t) for t in steps]),
+    ):
+        if lines:
+            click.echo(f"{heading}:")
+            for line in lines:
+                click.echo(f"  {line}")
+    if not (reminders or tasks or steps):
+        click.echo("Nothing on the agenda.")
+
+
+@main.command("recover")
+@click.argument("project")
+@click.pass_context
+def recover_cmd(ctx, project) -> None:
+    """Show where a project stands and what to do next."""
+    try:
+        s = _app(ctx).tasks.recover(project)
+    except KeyError as e:
+        raise click.ClickException(_message(e))
+    why = f" — {', '.join(s.reasons)}" if s.reasons else ""
+    click.echo(f"Project:      {s.project}")
+    click.echo(f"Status:       {s.light}{why}")
+    click.echo(f"Last change:  {_local(s.last_change)}")
+    click.echo(f"Last done:    {_format_task(s.last_done) if s.last_done else '—'}")
+    click.echo(f"Next step:    {_format_task(s.next_step) if s.next_step else '—'}")
+    for heading, tasks in (("Overdue", s.overdue), ("Blocked", s.blocked), ("Open", s.open)):
+        if tasks:
+            click.echo(f"{heading}:")
+            for t in tasks:
+                click.echo(f"  {_format_task(t)}")
+
+
+# --------------------------------------------------------------------------- #
+# Change log
+# --------------------------------------------------------------------------- #
+
+@main.group("log", help="Inspect the log of changes (without their content).")
+def log_group() -> None:
+    pass
+
+
+@log_group.command("show")
+@click.option("--limit", type=click.IntRange(min=1), default=20)
+@click.pass_context
+def log_show(ctx, limit) -> None:
+    """Show the newest entries."""
+    for e in _app(ctx).events.tail(limit):
+        target = f"{e.kind} #{e.object_id}" if e.object_id else e.kind
+        data = f" {json.dumps(e.data)}" if e.data else ""
+        click.echo(f"{e.seq}  {_local(e.at)}  {e.action} {target}{data}")
+
+
+@log_group.command("verify")
+@click.option("--expect", default=None, help="Head hash noted at an earlier check.")
+@click.pass_context
+def log_verify(ctx, expect) -> None:
+    """Check that no entry was changed or removed.
+
+    Entries cut off the end are only noticed with --expect, so keep the
+    printed head somewhere outside Lumos.
+    """
+    result = _app(ctx).events.verify(expect=expect)
+    if not result.ok:
+        raise click.ClickException(f"log is not intact: {result.problem}")
+    click.echo(f"OK, {result.entries} entries. Head: {result.head}")
+    if expect is None:
+        click.echo("Entries cut off the end are only noticed with --expect.")
+
+
+# --------------------------------------------------------------------------- #
+# Export
+# --------------------------------------------------------------------------- #
+
+@main.command("export")
+@click.option("--format", "-f", "fmt", type=click.Choice(FORMATS), required=True)
+@click.option("--out", "-o", type=click.Path(dir_okay=False), default=None,
+              help="Target file (default: standard output).")
+@click.option("--force", is_flag=True, help="Overwrite an existing file.")
+@click.pass_context
+def export_cmd(ctx, fmt, out, force) -> None:
+    """Export reminders and tasks as JSON, Markdown or a calendar file."""
+    data = export(_app(ctx), fmt)
+    if out is None:
+        click.get_binary_stream("stdout").write(data)
+        return
+    try:
+        write_file(out, data, overwrite=force)
+    except FileExistsError:
+        raise click.ClickException(f"{out} already exists (use --force)")
+    except OSError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"Exported to {out}.")
+
+
+# --------------------------------------------------------------------------- #
 # Drive
 # --------------------------------------------------------------------------- #
 
@@ -292,7 +549,7 @@ def drive_group() -> None:
 
 
 @drive_group.command("auth")
-@click.option("--headless", is_flag=True, help="Use console flow (no browser).")
+@click.option("--headless", is_flag=True, help="Print the sign-in URL instead of opening a browser.")
 @click.pass_context
 def drive_auth(ctx: click.Context, headless: bool) -> None:
     """Run the Google OAuth flow and cache credentials."""
@@ -300,7 +557,7 @@ def drive_auth(ctx: click.Context, headless: bool) -> None:
 
     try:
         _app(ctx).drive.authenticate(headless=headless)
-    except DriveError as e:
+    except (DriveError, OSError) as e:
         raise click.ClickException(str(e))
     click.echo("Authenticated. Token cached.")
 
@@ -426,7 +683,7 @@ def drive_mkdir(ctx: click.Context, name: str, parent_id: Optional[str]) -> None
 
 
 # --------------------------------------------------------------------------- #
-# Backup / restore (bridges reminders + Drive)
+# Backup / restore
 # --------------------------------------------------------------------------- #
 
 @main.command("backup")
@@ -441,11 +698,27 @@ def drive_mkdir(ctx: click.Context, name: str, parent_id: Optional[str]) -> None
     default=None,
     help="Keep only the most recent N backups (delete older ones after upload).",
 )
+@click.option(
+    "--file",
+    "path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Write the backup to this new local file instead of Drive.",
+)
 @click.pass_context
 def backup_cmd(
-    ctx: click.Context, folder_id: Optional[str], keep: Optional[int]
+    ctx: click.Context,
+    folder_id: Optional[str],
+    keep: Optional[int],
+    path: Optional[str],
 ) -> None:
-    """Upload the local SQLite DB to Google Drive as a timestamped backup."""
+    """Back up the database to Google Drive, or to a local file."""
+    if path is not None:
+        if folder_id is not None or keep is not None:
+            raise click.UsageError("--file cannot be combined with Drive options")
+        click.echo(f"Backed up to {_app(ctx).storage.write_backup(path)}.")
+        return
+
     from .drive import DriveError
 
     try:
@@ -456,20 +729,40 @@ def backup_cmd(
 
 
 @main.command("restore")
-@click.argument("file_id")
+@click.argument("file_id", required=False)
+@click.option(
+    "--file",
+    "path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Restore from this local file instead of Drive.",
+)
 @click.confirmation_option(
     prompt="This will replace your local Lumos database. Continue?"
 )
 @click.pass_context
-def restore_cmd(ctx: click.Context, file_id: str) -> None:
-    """Replace local DB with a backup from Drive."""
+def restore_cmd(
+    ctx: click.Context, file_id: Optional[str], path: Optional[str]
+) -> None:
+    """Replace the local database with a backup.
+
+    FILE_ID names a backup on Google Drive. The backup is checked before
+    anything changes, and the previous data is kept as a local copy.
+    """
+    if (file_id is None) == (path is None):
+        raise click.UsageError("pass either FILE_ID or --file")
+
     from .drive import DriveError
 
+    app = _app(ctx)
     try:
-        path = _app(ctx).restore_from_drive(file_id)
+        if path is not None:
+            safety_copy = app.restore_from_file(path)
+        else:
+            safety_copy = app.restore_from_drive(file_id)
     except (DriveError, ValueError) as e:
         raise click.ClickException(str(e))
-    click.echo(f"Restored to {path}.")
+    click.echo(f"Restored. Previous data: {safety_copy}")
 
 
 @main.command("status")
@@ -484,6 +777,7 @@ def status_cmd(ctx: click.Context) -> None:
     click.echo(f"Home:           {app.config.home}")
     click.echo(f"Reminders:      {open_} open ({total} total)")
     click.echo(f"Due now:        {due}")
+    click.echo(f"Tasks:          {len(app.tasks.list())} open")
     if nxt is not None:
         click.echo(f"Next:           {nxt}")
     else:
