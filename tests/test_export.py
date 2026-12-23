@@ -4,7 +4,6 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -161,8 +160,12 @@ def test_overwrite_keeps_links_and_permissions(tmp_path):
     shared.unlink()
     write_file(link, b"again", overwrite=True)
     assert link.is_symlink() and shared.read_bytes() == b"again"
-    write_file("/dev/null", b"new", overwrite=True)
-    assert Path("/dev/null").is_char_device()
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    write_file(pipe, b"new", overwrite=True)
+    assert pipe.is_fifo() and os.read(reader, 10) == b"new"
+    os.close(reader)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs hard links")
