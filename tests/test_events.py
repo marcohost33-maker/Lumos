@@ -95,4 +95,5 @@ def test_cli(filled):
     assert "deleted task #1" in run("show", "--limit", "1").output
     head = filled.events.verify().head
     assert head in run("verify", "--expect", head).output
+    assert "--expect" in run("verify").output
     assert run("verify", "--expect", "abc").exit_code == 1

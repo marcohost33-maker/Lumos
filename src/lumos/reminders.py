@@ -16,6 +16,7 @@ date or a clock time is resolved as *local wall time on that date*, so
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Iterable, Iterator, Literal, Optional
@@ -43,6 +44,9 @@ _TODAY_RE = re.compile(r"^\s*today(?:\s+(.*))?$", re.IGNORECASE)
 _DOTTED_RE = re.compile(
     r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{4})(?!\d)|(\d{2})(?![\d:]))?"
 )
+
+# "9" or "10.30" could be a day or a time; dateutil silently picks a day.
+_BARE_NUMBER_RE = re.compile(r"^\d{1,4}$|^\d{1,2}[.,]\d{1,2}$")
 
 _DEFAULT_HOUR = 9
 
@@ -106,9 +110,17 @@ def _parse_on(text: str, midnight: datetime) -> datetime:
     The default must stay naive: a zone-aware one would stamp *today's* UTC
     offset onto a date that may lie on the other side of a DST change.
     """
+    if _BARE_NUMBER_RE.match(text.strip()):
+        raise ValueError("write a time as 9:00 and a date as 2026-06-01")
     text = _DOTTED_RE.sub(_dotted_to_iso, text)
-    parsed = dateutil_parser.parse(text, default=midnight)
-    probe = dateutil_parser.parse(text, default=midnight.replace(hour=23))
+    with warnings.catch_warnings():
+        # "09:00 EST" would otherwise be read as 09:00 local time.
+        warnings.simplefilter("error", dateutil_parser.UnknownTimezoneWarning)
+        try:
+            parsed = dateutil_parser.parse(text, default=midnight)
+            probe = dateutil_parser.parse(text, default=midnight.replace(hour=23))
+        except dateutil_parser.UnknownTimezoneWarning:
+            raise ValueError("unknown time zone, use an offset like +02:00") from None
     if parsed.hour != probe.hour:  # no time of day in the text
         parsed = parsed.replace(hour=_DEFAULT_HOUR)
     return parsed
@@ -143,8 +155,9 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
 
         # Fallback: dateutil
         return _ensure_aware(_parse_on(s, _local_midnight(now)))
-    except (ValueError, OverflowError) as e:
-        raise ValueError(f"could not parse date: {text!r}") from e
+    except (ValueError, OverflowError, OSError) as e:  # OSError: Windows, before 1970
+        hint = f" ({e})" if type(e) is ValueError else ""
+        raise ValueError(f"could not parse date: {text!r}{hint}") from e
 
 
 def _unit_to_shift(unit: str, n: int) -> tuple[int, timedelta]:

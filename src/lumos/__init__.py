@@ -20,7 +20,7 @@ from typing import Optional
 from .config import Config
 from .events import EventLog
 from .reminders import Reminder, ReminderService
-from .storage import Storage, StorageError, open_backup
+from .storage import Storage, StorageError
 from .tasks import Task, TaskService
 
 __all__ = [
@@ -83,15 +83,11 @@ class Lumos:
         The backup is checked first; an unusable one changes nothing.
         Returns the copy of the previous data, kept under ``backups/``.
         """
-        with open_backup(path):
-            pass
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        safety_copy = self.storage.write_backup(
-            self.config.home / "backups" / f"before-restore-{ts}.db", exact=True
-        )
-        self.storage.replace_with(path)
-        with self.storage.transaction() as cur:
-            self.events.append(cur, "restored", "database", None)
+        with self.storage.prepare_restore(path) as prepared:
+            with prepared.transaction() as cur:
+                EventLog(prepared).append(cur, "restored", "database", None)
+            safety_copy = self.storage.safety_copy("before-restore")
+            self.storage.replace_with(prepared)
         return safety_copy
 
     def backup_to_drive(

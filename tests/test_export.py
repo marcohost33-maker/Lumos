@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 from dateutil.rrule import rrulestr
 
 from lumos.cli import main
-from lumos.export import export
+from lumos.export import export, write_file
 from lumos.reminders import _as_local, next_occurrence
 
 pytestmark = pytest.mark.usefixtures("zurich")
@@ -62,7 +64,9 @@ def test_ics_rule_yields_the_same_dates_as_lumos(app, recurring, day):
 def test_ics_snoozed_series_is_one_extra_event(app):
     r = app.reminders.add("x", when="2026-01-15 09:00", recurring="daily")
     app.reminders.snooze(r.id, hours=3)
-    once, series = _events(app)
+    events = _events(app)
+    assert len(events) == 2
+    once, series = events
     assert once["DTSTART"] == "20260115T140000Z" and "RRULE" not in once
     assert series["DTSTART"] == "20260116T090000"
     assert once["UID"] != series["UID"]
@@ -118,3 +122,55 @@ def test_cli_writes_exact_bytes_and_does_not_overwrite(app, tmp_path):
 def test_unknown_format(app):
     with pytest.raises(ValueError):
         export(app, "xml")
+
+
+def test_failed_overwrite_keeps_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / "x.ics"
+    write_file(path, b"old", overwrite=False)
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("os.fsync", full)
+    with pytest.raises(OSError):
+        write_file(path, b"new", overwrite=True)
+    with pytest.raises(OSError):
+        write_file(tmp_path / "y.ics", b"new", overwrite=False)
+    assert path.read_bytes() == b"old"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.ics"]
+
+
+def test_existing_files_are_only_overwritten_on_request(tmp_path):
+    write_file(tmp_path / "x", b"old", overwrite=False)
+    with pytest.raises(FileExistsError):
+        write_file(tmp_path / "x", b"new", overwrite=False)
+    assert (tmp_path / "x").read_bytes() == b"old"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links, permissions and pipes")
+def test_overwrite_keeps_links_and_permissions(tmp_path):
+    shared, link = tmp_path / "shared.ics", tmp_path / "link.ics"
+    write_file(shared, b"old", overwrite=False)
+    assert shared.stat().st_mode & 0o777 == 0o600
+    shared.chmod(0o644)
+    link.symlink_to(shared)
+    write_file(link, b"new", overwrite=True)
+    assert link.is_symlink() and shared.read_bytes() == b"new"
+    assert shared.stat().st_mode & 0o777 == 0o644
+    write_file("/dev/null", b"new", overwrite=True)
+    assert Path("/dev/null").is_char_device()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs hard links")
+def test_overwrite_swaps_the_file_instead_of_rewriting_it(tmp_path):
+    write_file(tmp_path / "x", b"old", overwrite=False)
+    os.link(tmp_path / "x", tmp_path / "same file")
+    write_file(tmp_path / "x", b"new", overwrite=True)
+    assert (tmp_path / "x").read_bytes() == b"new"
+    assert (tmp_path / "same file").read_bytes() == b"old"
+
+
+def test_a_directory_is_never_replaced(tmp_path):
+    with pytest.raises(OSError):
+        write_file(tmp_path, b"", overwrite=True)
+    assert tmp_path.is_dir()

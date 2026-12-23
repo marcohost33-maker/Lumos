@@ -51,14 +51,18 @@ def backup(app, tmp_path):
     return path
 
 
-def test_backup_contains_changes_another_reader_keeps_in_the_wal(app, tmp_path):
-    app.reminders.add("old", when="in 1 hour")
-    reader = sqlite3.connect(app.config.db_path)
-    reader.execute("BEGIN")
-    reader.execute("SELECT * FROM reminders").fetchall()
-    app.reminders.add("new", when="in 1 hour")
-    path = app.storage.write_backup(tmp_path / "b.db")
-    reader.close()
+def test_backup_contains_changes_another_reader_keeps_in_the_wal(
+    config, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(storage_module, "wal_is_safe", lambda: True)
+    with Lumos(config=config) as app:
+        app.reminders.add("old", when="in 1 hour")
+        reader = sqlite3.connect(config.db_path)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM reminders").fetchall()
+        app.reminders.add("new", when="in 1 hour")
+        path = app.storage.write_backup(tmp_path / "b.db")
+        reader.close()
 
     copy = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
     assert {t for (t,) in copy.execute("SELECT text FROM reminders")} == {"old", "new"}
@@ -74,9 +78,11 @@ def test_backup_does_not_overwrite(app, backup):
 
 
 def test_restore_replaces_data_and_keeps_a_copy(app, backup):
+    mode = app.storage.conn.execute("PRAGMA journal_mode").fetchone()
     safety_copy = app.restore_from_file(backup)
     assert _texts(app) == {"from backup"}
-    assert app.storage.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert app.storage.conn.execute("PRAGMA journal_mode").fetchone() == mode
+    assert app.events.tail(1)[0].action == "restored" and app.events.verify().ok
     app.restore_from_file(safety_copy)  # and back again
     assert _texts(app) == {"from backup", "newer"}
 
@@ -124,9 +130,33 @@ def _newer(path):
     _sqlite(path, "UPDATE meta SET value = '99' WHERE key = 'schema_version'")
 
 
+def _run_sql(script):
+    return lambda path: _sqlite(path, script)
+
+
 @pytest.mark.parametrize(
-    "spoil", [_junk, _truncated, _foreign, _newer, lambda p: p.write_bytes(b""),
-              lambda p: p.unlink()]
+    "spoil",
+    [
+        _junk, _truncated, _foreign, _newer,
+        lambda p: p.write_bytes(b""),
+        lambda p: p.unlink(),
+        _run_sql("ALTER TABLE tasks DROP COLUMN priority")
+        if sqlite3.sqlite_version_info >= (3, 35)
+        else _foreign,
+        _run_sql("DROP TABLE events"),
+        _run_sql(  # opens fine, but the index no longer matches its table
+            "PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql ="
+            " 'CREATE INDEX idx_reminders_due ON reminders(text)'"
+            " WHERE name = 'idx_reminders_due'"
+        ),
+        _run_sql(
+            "CREATE TRIGGER t AFTER INSERT ON reminders BEGIN DELETE FROM tasks; END"
+        ),
+        _run_sql(
+            "INSERT INTO tasks (project, title, status, priority, blocked_by,"
+            " created_at, updated_at) VALUES ('p', 't', 'inbox', 2, 99, '', '')"
+        ),
+    ],
 )
 def test_unusable_backup_changes_nothing(app, config, backup, spoil):
     spoil(backup)
@@ -152,10 +182,16 @@ def test_restore_repairs_a_partly_damaged_database(app, config, backup):
     assert safety_copy.stat().st_size == before * 4096
 
 
-def test_restore_accepts_another_page_size(app, backup):
+@pytest.mark.parametrize("wal", [True, False])
+def test_restore_accepts_another_page_size(config, backup, monkeypatch, wal):
     _sqlite(backup, "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;")
-    app.restore_from_file(backup)
-    assert _texts(app) == {"from backup"}
+    monkeypatch.setattr(storage_module, "wal_is_safe", lambda: wal)
+    with Lumos(config=config) as app:
+        try:
+            app.restore_from_file(backup)
+        except StorageError as e:
+            pytest.fail(str(e))
+        assert _texts(app) == {"from backup"}
 
 
 def test_backup_holds_no_remains_of_deleted_entries(app, tmp_path):
@@ -175,11 +211,49 @@ def test_restore_accepts_backups_of_the_previous_schema(app, tmp_path):
     assert app.events.verify().ok
 
 
-def test_upgrade_keeps_reminders_and_sets_the_series_start(tmp_path):
+def test_upgrade_keeps_reminders_and_a_copy_of_the_old_file(app, tmp_path):
     s = Storage(_sqlite(tmp_path / "v1.db", V1_SCHEMA))
     row = s.conn.execute("SELECT * FROM reminders").fetchone()
     assert row["text"] == "old" and row["anchor_at"] == row["due_at"]
     s.close()
+    (copy,) = (tmp_path / "backups").iterdir()
+    assert copy.name.startswith("before-upgrade-from-schema-1-")
+    conn = sqlite3.connect(copy)
+    assert conn.execute("SELECT value FROM meta").fetchone() == ("1",)
+    conn.close()
+    app.restore_from_file(copy)
+    assert _texts(app) == {"old"}
+
+
+def test_no_copy_without_an_upgrade(config):
+    for _ in range(2):
+        Lumos(config=config).close()
+    assert not (config.home / "backups").exists()
+
+
+def test_upgrade_needs_its_safety_copy(tmp_path):
+    path = _sqlite(tmp_path / "v1.db", V1_SCHEMA)
+    (tmp_path / "backups").write_text("a file where the directory belongs")
+    with pytest.raises(StorageError, match="cannot write backup"):
+        Storage(path)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT value FROM meta").fetchone() == ("1",)
+    conn.close()
+
+
+def test_restore_without_enough_space_changes_nothing(app, tmp_path):
+    for i in range(100):
+        app.reminders.add(f"{i}" * 2000, when="in 1 hour")
+    path = app.storage.write_backup(tmp_path / "b.db")
+    app.reminders.add("newer", when="in 1 hour")
+    before = _texts(app)
+    with app.storage.transaction() as cur:
+        cur.execute("DELETE FROM reminders WHERE text != 'newer'")
+    app.storage.conn.execute("VACUUM")
+    app.storage.conn.execute("PRAGMA max_page_count = 20")
+    with pytest.raises(StorageError, match="nothing was changed"):
+        app.restore_from_file(path)
+    assert _texts(app) == {"newer"} < before and _intact(app)
 
 
 def test_failed_upgrade_leaves_the_old_version(tmp_path, monkeypatch):
@@ -224,8 +298,8 @@ def test_new_data_is_private_and_existing_permissions_are_kept(config, tmp_path)
     with Lumos(config=config) as app:
         app.reminders.add("x", when="in 1 hour")
         assert mode(config.home) == 0o700
-        for name in ("lumos.db", "lumos.db-wal", "lumos.db-shm"):
-            assert mode(config.home / name) == 0o600
+        for path in config.home.glob("lumos.db*"):  # with -wal and -shm, if any
+            assert mode(path) == 0o600
         assert mode(app.storage.write_backup(tmp_path / "b.db")) == 0o600
     config.home.chmod(0o750)
     Lumos(config=config).close()

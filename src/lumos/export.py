@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Optional
 
 from .reminders import Reminder, _as_local, _now_utc, next_occurrence
@@ -14,6 +18,42 @@ if TYPE_CHECKING:
     from . import Lumos
 
 FORMATS = ("json", "md", "ics")
+
+
+def write_file(path: str | Path, data: bytes, *, overwrite: bool) -> None:
+    """Write ``data`` completely or not at all.
+
+    A new file is readable only by its owner; an overwritten one keeps its
+    permissions, and a symbolic link keeps pointing to it.
+    """
+    path = Path(path)
+    exists = path.exists()
+    if exists and not overwrite:
+        raise FileExistsError(path)
+    if exists and not path.is_file():  # a device or pipe cannot be swapped
+        path.write_bytes(data)
+        return
+    if exists:
+        path = path.resolve()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    claimed = False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if exists:
+            shutil.copymode(path, tmp)
+        else:
+            # Claim the name first: os.replace() would overwrite silently.
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            claimed = True
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        if claimed:
+            os.unlink(path)
+        raise
 
 
 def export(app: "Lumos", fmt: str) -> bytes:

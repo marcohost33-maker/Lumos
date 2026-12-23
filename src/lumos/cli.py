@@ -2,18 +2,16 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import sys
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
 import click
 
 from . import Lumos, __version__
 from .config import Config
-from .export import FORMATS, export
+from .export import FORMATS, export, write_file
 from .reminders import Reminder, _as_local, _ensure_aware, _local_midnight, _now_utc
 from .storage import StorageError
 from .tasks import OPEN_STATUSES, PRIORITIES, STATUSES, Task
@@ -41,6 +39,11 @@ def _local(dt: datetime) -> str:
     return f"{_as_local(dt):%Y-%m-%d %H:%M}"
 
 
+def _warn_if_past(due_at: Optional[datetime]) -> None:
+    if due_at and due_at <= _now_utc():
+        click.echo("Note: this date is in the past.", err=True)
+
+
 def _format_task(t: Task) -> str:
     details = [t.status]
     if t.priority != 2:
@@ -60,6 +63,8 @@ class _Main(click.Group):
             return super().invoke(ctx)
         except (StorageError, sqlite3.DatabaseError) as e:
             raise click.ClickException(str(e)) from e
+        except OverflowError as e:  # an id beyond SQLite's 64 bits
+            raise click.ClickException("number too large") from e
 
 
 def _format_drive_file(f: dict) -> str:
@@ -87,6 +92,9 @@ def _format_drive_file(f: dict) -> str:
 @click.pass_context
 def main(ctx: click.Context, home: Optional[str]) -> None:
     """Lumos — reminders, tasks & Google Drive sync."""
+    # Redirected output on Windows often cannot encode "✓" or other scripts.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     config = Config.for_home(home) if home else Config.default()
     app = Lumos(config=config)
     ctx.obj = {"app": app}
@@ -129,6 +137,7 @@ def remind_add(
         raise click.ClickException(str(e))
     click.echo(f"Added reminder #{r.id}.")
     _print_reminder(r)
+    _warn_if_past(r.due_at)
 
 
 @remind_group.command("list")
@@ -340,6 +349,7 @@ def task_add(ctx, project, title, status, priority, when, after, notes) -> None:
     except (KeyError, ValueError) as e:
         raise click.ClickException(_message(e))
     click.echo(f"Added {_format_task(t)}")
+    _warn_if_past(t.due_at)
 
 
 @task_group.command("list")
@@ -430,7 +440,7 @@ def agenda_cmd(ctx, days) -> None:
     end = _ensure_aware(_local_midnight(_now_utc(), days=days))
     reminders = app.reminders.in_window(before=end)
     tasks = app.tasks.due_before(end)
-    steps = [app.tasks.recover(p).next_step for p in app.tasks.projects()]
+    steps = [project.next_step for project in app.tasks.recover_all()]
     steps = [t for t in steps if t is not None and t not in tasks]
     for heading, lines in (
         ("Reminders", [str(r) for r in reminders]),
@@ -500,6 +510,8 @@ def log_verify(ctx, expect) -> None:
     if not result.ok:
         raise click.ClickException(f"log is not intact: {result.problem}")
     click.echo(f"OK, {result.entries} entries. Head: {result.head}")
+    if expect is None:
+        click.echo("Entries cut off the end are only noticed with --expect.")
 
 
 # --------------------------------------------------------------------------- #
@@ -518,12 +530,8 @@ def export_cmd(ctx, fmt, out, force) -> None:
     if out is None:
         click.get_binary_stream("stdout").write(data)
         return
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if force else os.O_EXCL)
     try:
-        # O_BINARY (Windows only) keeps the CRLF line ends of .ics intact.
-        fd = os.open(out, flags | getattr(os, "O_BINARY", 0), 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        write_file(out, data, overwrite=force)
     except FileExistsError:
         raise click.ClickException(f"{out} already exists (use --force)")
     except OSError as e:

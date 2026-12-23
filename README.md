@@ -23,7 +23,10 @@ exposed as a Python library and a `lumos` CLI.
   text of your reminders or tasks (`lumos log verify`).
 - **Persistent storage** — local SQLite database under `~/.lumos/`,
   configured with WAL + `synchronous=NORMAL` for a good durability /
-  performance tradeoff.
+  performance tradeoff: after a power loss the last change may be missing,
+  but the database stays intact. SQLite releases with the
+  [WAL-reset bug](https://www.sqlite.org/wal.html) use a rollback journal
+  with `synchronous=FULL` instead.
 - **Google Drive integration** — list, upload, download (with native
   Google Workspace export), delete and search files. Uses the **narrow
   `drive.file` scope** so Lumos only ever sees its own files. OAuth
@@ -32,7 +35,10 @@ exposed as a Python library and a `lumos` CLI.
 - **Backup / restore** — one command to push your database to Drive or a
   local file and restore from there (`lumos backup` / `lumos restore`), with
   optional retention (`--keep N`). A backup is checked before it replaces
-  anything, and the previous data is kept under `~/.lumos/backups/`.
+  anything, and the previous data is kept under `~/.lumos/backups/`. The
+  same happens before an update changes the database. Delete these copies
+  when you no longer need them: they still contain what you deleted since,
+  and restoring one brings it back.
 - **Offline-friendly** — every Drive operation is wrapped in a clean
   `DriveClient` abstraction; tests run without network access.
 

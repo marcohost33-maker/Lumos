@@ -81,7 +81,8 @@ class TaskService:
         blocked_by: Optional[int] = None,
         notes: Optional[str] = None,
     ) -> Task:
-        project, title = _text(project, "project"), _text(title, "title")
+        project = self._project(_text(project, "project"))
+        title = _text(title, "title")
         if status not in OPEN_STATUSES:
             raise ValueError(f"a new task must be one of {OPEN_STATUSES}")
         _check_priority(priority)
@@ -150,7 +151,7 @@ class TaskService:
         """Change fields; ``None`` clears ``when``, ``blocked_by`` or ``notes``."""
         changes: dict = {}
         if project is not None:
-            changes["project"] = _text(project, "project")
+            changes["project"] = self._project(_text(project, "project"))
         if title is not None:
             changes["title"] = _text(title, "title")
         if priority is not None:
@@ -200,16 +201,22 @@ class TaskService:
     ) -> list[Task]:
         sql, params = "SELECT * FROM tasks", ()
         if project is not None:
-            sql, params = sql + " WHERE project = ?", (project.strip(),)
+            sql, params = sql + " WHERE project = ?", (self._project(project),)
         rows = self.storage.conn.execute(sql + " ORDER BY id", params)
         tasks = [Task.from_row(r) for r in rows]
         return [t for t in tasks if include_closed or t.is_open]
 
     def projects(self) -> list[str]:
         rows = self.storage.conn.execute(
-            "SELECT project FROM tasks GROUP BY project ORDER BY project"
+            "SELECT DISTINCT project FROM tasks ORDER BY project"
         )
         return [r["project"] for r in rows]
+
+    def _project(self, name: str) -> str:
+        """The spelling already in use, so that "Übung" and "übung" are one."""
+        name = name.strip()
+        same = (p for p in self.projects() if p.casefold() == name.casefold())
+        return next(same, name)
 
     def due_before(self, before: datetime) -> list[Task]:
         due = [t for t in self.list() if t.due_at and t.due_at < before]
@@ -217,11 +224,25 @@ class TaskService:
 
     def recover(self, project: str) -> Recovery:
         """Summarise a project: how it stands and what to do next."""
-        now = _now_utc()
         tasks = self.list(project=project, include_closed=True)
         if not tasks:
             raise KeyError(f"no project named {project!r}")
-        open_ids = {t.id for t in self.list()}  # blockers may be in other projects
+        rows = self.storage.conn.execute(
+            f"SELECT id FROM tasks WHERE status IN {OPEN_STATUSES}"
+        )
+        return self._summary(tasks, {r["id"] for r in rows})
+
+    def recover_all(self) -> list[Recovery]:
+        """:meth:`recover` for every project, reading the tasks only once."""
+        projects: dict[str, list[Task]] = {}
+        for t in self.list(include_closed=True):
+            projects.setdefault(t.project, []).append(t)
+        open_ids = {t.id for tasks in projects.values() for t in tasks if t.is_open}
+        return [self._summary(projects[p], open_ids) for p in sorted(projects)]
+
+    @staticmethod
+    def _summary(tasks: list[Task], open_ids: set[int]) -> Recovery:
+        now = _now_utc()
         open_ = [t for t in tasks if t.is_open]
         blocked = [t for t in open_ if t.blocked_by in open_ids]
         waiting = [t for t in open_ if t.status == "waiting" and t not in blocked]

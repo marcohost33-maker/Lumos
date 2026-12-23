@@ -76,7 +76,12 @@ def test_project_names_ignore_case(app):
     app.tasks.add("Lumos", "a")
     app.tasks.add("lumos", "b")
     assert len(app.tasks.projects()) == 1
+    assert len(app.tasks.list(project="LUMOS")) == 2
     assert len(app.tasks.recover("LUMOS").open) == 2
+    app.tasks.add("Übung", "c")
+    assert app.tasks.add("übung", "d").project == "Übung"
+    assert app.tasks.update(1, project="ÜBUNG").project == "Übung"
+    assert len(app.tasks.list(project="übung")) == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -140,7 +145,15 @@ def test_recovery_is_fast(app):
         )
     start = time.perf_counter()
     assert len(app.tasks.recover("p3").open) == 500
+    assert len(app.tasks.recover_all()) == 20
     assert time.perf_counter() - start < 2  # target from the roadmap
+
+
+def test_recover_all_equals_one_by_one(app):
+    a = app.tasks.add("b", "x", when="2026-05-07")
+    app.tasks.add("a", "y", blocked_by=a.id)
+    app.tasks.move(app.tasks.add("c", "z").id, "done")
+    assert app.tasks.recover_all() == [app.tasks.recover(p) for p in ("a", "b", "c")]
 
 
 # --------------------------------------------------------------------------- #

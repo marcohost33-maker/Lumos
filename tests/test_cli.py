@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 
 from click.testing import CliRunner
 from freezegun import freeze_time
@@ -198,3 +201,32 @@ def test_python_dash_m_lumos_works(tmp_path):
     )
     assert proc.returncode == 0
     assert "remind" in proc.stdout
+
+
+def _python_m_lumos(home, *args, **kwargs):
+    return subprocess.run(
+        [sys.executable, "-m", "lumos", "--home", str(home), *args],
+        capture_output=True, timeout=30, **kwargs,
+    )
+
+
+def test_output_survives_a_narrow_encoding(tmp_path):
+    """Redirected output on Windows is cp1252, which has no check mark."""
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    _python_m_lumos(tmp_path, "remind", "add", "caf\u00e9 \u65e5\u672c", "-w", "in 1 hour")
+    _python_m_lumos(tmp_path, "remind", "complete", "1")
+    result = _python_m_lumos(tmp_path, "remind", "list", "--all", env=env)
+    assert result.returncode == 0, result.stderr
+    assert "[?] #1 caf\u00e9 ??" in result.stdout.decode("cp1252")
+
+
+def test_past_dates_and_huge_ids_give_a_message(tmp_path):
+    home = str(tmp_path)
+    r = _run(["--home", home, "remind", "add", "x", "--when", "2020-01-01"])
+    assert r.exit_code == 0 and "in the past" in r.output
+    r = _run(["--home", home, "task", "add", "p", "t", "--when", "2020-01-01"])
+    assert r.exit_code == 0 and "in the past" in r.output
+    r = _run(["--home", home, "remind", "add", "x", "--when", "in 1 hour"])
+    assert "in the past" not in r.output
+    r = _run(["--home", home, "remind", "complete", "9" * 30])
+    assert r.exit_code == 1 and "Error:" in r.output

@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -52,7 +53,7 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """
         CREATE TABLE tasks (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            project     TEXT    NOT NULL COLLATE NOCASE,
+            project     TEXT    NOT NULL,
             title       TEXT    NOT NULL,
             status      TEXT    NOT NULL,
             priority    INTEGER NOT NULL,         -- 1 = high, 2 = normal, 3 = low
@@ -86,6 +87,19 @@ class StorageError(RuntimeError):
     """The database cannot be opened, read or replaced safely."""
 
 
+def wal_is_safe(version: tuple[int, ...] = sqlite3.sqlite_version_info) -> bool:
+    """False for SQLite releases that can silently lose data in WAL mode.
+
+    Up to 3.51.2, a checkpoint racing with a write from another process could
+    skip pages. Fixed in 3.51.3, backported to 3.50.7 and 3.44.6.
+    """
+    return (
+        version >= (3, 51, 3)
+        or (3, 50, 7) <= version < (3, 51)
+        or (3, 44, 6) <= version < (3, 45)
+    )
+
+
 def _schema_version(conn: sqlite3.Connection) -> int:
     """Stored version; 0 for a database without Lumos tables."""
     has_meta = conn.execute(
@@ -95,6 +109,31 @@ def _schema_version(conn: sqlite3.Connection) -> int:
         return 0
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     return int(row[0]) if row else 0
+
+
+def _structure(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """Columns per table, plus any view or trigger; SQLite's own tables aside."""
+    names = conn.execute(
+        "SELECT name FROM sqlite_master"
+        " WHERE type != 'index' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    return {
+        name: [row[0] for row in conn.execute(
+            "SELECT name FROM pragma_table_info(?)", (name,)
+        )]
+        for (name,) in names
+    }
+
+
+def _structure_of_version(version: int) -> dict[str, list[str]]:
+    conn = sqlite3.connect(":memory:")
+    try:
+        for step in _MIGRATIONS[:version]:
+            for statement in step:
+                conn.execute(statement)
+        return _structure(conn)
+    finally:
+        conn.close()
 
 
 def _require_known_version(version: int) -> None:
@@ -124,30 +163,6 @@ def _copy_database(
     src.backup(dst, progress=give_up_when_locked, sleep=0.05)
 
 
-def _page_size(conn: sqlite3.Connection) -> int:
-    return conn.execute("PRAGMA page_size").fetchone()[0]
-
-
-@contextmanager
-def _with_page_size(
-    src: sqlite3.Connection, size: int
-) -> Iterator[sqlite3.Connection]:
-    """``src``, or a temporary copy: a WAL database cannot change its page size."""
-    if _page_size(src) == size:
-        yield src
-        return
-    with tempfile.TemporaryDirectory(prefix="lumos-") as tmp:
-        copy = sqlite3.connect(str(Path(tmp) / "copy.db"), isolation_level=None)
-        try:
-            _copy_database(src, copy)
-            copy.execute("PRAGMA journal_mode = DELETE;")
-            copy.execute(f"PRAGMA page_size = {size};")
-            copy.execute("VACUUM;")
-            yield copy
-        finally:
-            copy.close()
-
-
 @contextmanager
 def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
     """Open ``path`` read-only after checking it is an intact Lumos database."""
@@ -161,12 +176,13 @@ def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
         if result != "ok":
             raise StorageError(f"backup is damaged: {result}")
         version = _schema_version(conn)
-        has_reminders = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reminders'"
-        ).fetchone()
-        if version < 1 or not has_reminders:
+        if version < 1:
             raise StorageError("not a Lumos backup")
         _require_known_version(version)
+        if _structure(conn) != _structure_of_version(version):
+            raise StorageError("not a Lumos backup: unexpected tables or columns")
+        if conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise StorageError("backup is damaged: a task refers to a missing one")
     except (sqlite3.DatabaseError, ValueError) as e:
         if conn is not None:
             conn.close()
@@ -205,14 +221,7 @@ class Storage:
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute("PRAGMA foreign_keys = ON;")
-            # WAL gives readers and writers concurrency; synchronous=NORMAL is
-            # the sweet spot per SQLite's own guidance: ACID is preserved
-            # except that a transaction *committed* immediately before a
-            # power loss may roll back. For a personal reminders app this is
-            # the right tradeoff vs the perf cost of synchronous=FULL.
-            # https://www.sqlite.org/wal.html
-            self.conn.execute("PRAGMA journal_mode = WAL;")
-            self.conn.execute("PRAGMA synchronous = NORMAL;")
+            self._set_journal_mode()
             # Overwrite deleted reminders instead of only freeing their space.
             self.conn.execute("PRAGMA secure_delete = ON;")
             # Modest in-memory cache + temp store for snappier queries.
@@ -231,6 +240,29 @@ class Storage:
             self.conn.close()
             raise
 
+    def _set_journal_mode(self) -> None:
+        """WAL where this SQLite handles it correctly, a rollback journal elsewhere.
+
+        The mode is stored in the file, so another Python may have set it.
+        """
+        wanted = "wal" if wal_is_safe() else "delete"
+        active = self.conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if active != wanted:
+            try:
+                # Do not wait: the mode cannot change while others use the file.
+                self.conn.execute("PRAGMA busy_timeout = 0;")
+                active = self.conn.execute(f"PRAGMA journal_mode = {wanted}").fetchone()[0]
+            except sqlite3.OperationalError:
+                pass  # keep the current mode, the next start tries again
+            finally:
+                self.conn.execute("PRAGMA busy_timeout = 5000;")
+        # With WAL, synchronous=NORMAL is the sweet spot per SQLite's own
+        # guidance: a transaction committed immediately before a power loss
+        # may roll back, but the database stays intact. A rollback journal
+        # needs FULL for the same. https://www.sqlite.org/wal.html
+        level = "NORMAL" if active == "wal" else "FULL"
+        self.conn.execute(f"PRAGMA synchronous = {level};")
+
     def _migrate(self) -> None:
         if _schema_version(self.conn) == SCHEMA_VERSION:
             return
@@ -238,6 +270,8 @@ class Storage:
             # Read again: another process may have upgraded while we waited.
             version = _schema_version(self.conn)
             _require_known_version(version)
+            if 0 < version < SCHEMA_VERSION:
+                self.safety_copy(f"before-upgrade-from-schema-{version}")
             for step in _MIGRATIONS[version:]:
                 for statement in step:
                     cur.execute(statement)
@@ -271,6 +305,9 @@ class Storage:
         dest = Path(dest)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise StorageError(f"cannot write backup: {e}") from e
+        try:
             os.close(os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
         except FileExistsError:
             raise StorageError(f"backup file already exists: {dest}") from None
@@ -278,14 +315,17 @@ class Storage:
             raise StorageError(f"cannot write backup: {e}") from e
         try:
             copy = sqlite3.connect(str(dest), isolation_level=None)
+            # A connection cannot be copied while it writes, as during an upgrade.
+            source = sqlite3.connect(str(self.db_path), isolation_level=None)
             try:
-                _copy_database(self.conn, copy)
+                _copy_database(source, copy)
                 # One plain file, readable even from read-only media.
                 copy.execute("PRAGMA journal_mode = DELETE;")
                 if not exact:
                     # Leave out remains of deleted entries.
                     copy.execute("VACUUM;")
             finally:
+                source.close()
                 copy.close()
             if not exact:
                 with open_backup(dest):
@@ -297,20 +337,54 @@ class Storage:
             raise
         return dest
 
-    def replace_with(self, backup: str | Path) -> None:
-        """Replace all content with ``backup`` after checking it.
+    def safety_copy(self, reason: str) -> Path:
+        """Keep the current data under ``backups/`` before a risky change."""
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        return self.write_backup(
+            self.db_path.parent / "backups" / f"{reason}-{ts}.db", exact=True
+        )
+
+    @contextmanager
+    def prepare_restore(self, backup: str | Path) -> Iterator["Storage"]:
+        """A checked, upgraded temporary copy of ``backup``.
+
+        Everything that can fail happens on this copy, so that
+        :meth:`replace_with` is the only step that touches local data.
+        """
+        with open_backup(backup) as src, tempfile.TemporaryDirectory(
+            prefix="lumos-"
+        ) as tmp:
+            path = Path(tmp) / "restore.db"
+            copy = sqlite3.connect(str(path), isolation_level=None)
+            try:
+                _copy_database(src, copy)
+                copy.execute("PRAGMA journal_mode = DELETE;")
+                # A WAL database cannot change its page size, so match it here.
+                size = self.conn.execute("PRAGMA page_size").fetchone()[0]
+                copy.execute(f"PRAGMA page_size = {size};")
+                copy.execute("VACUUM;")
+            except sqlite3.DatabaseError as e:
+                raise StorageError(f"cannot prepare backup: {e}") from e
+            finally:
+                copy.close()
+            prepared = Storage(path)
+            try:
+                yield prepared
+            finally:
+                prepared.close()
+
+    def replace_with(self, prepared: "Storage") -> None:
+        """Replace all content in one transaction.
 
         The content is swapped inside the open database rather than by
         exchanging files: a leftover ``-wal`` file would be replayed over the
         restored one, and other processes would keep using the old file.
         """
-        with open_backup(backup) as src:
-            try:
-                with _with_page_size(src, _page_size(self.conn)) as fitting:
-                    _copy_database(fitting, self.conn)
-            except sqlite3.DatabaseError as e:
-                raise StorageError(f"restore failed, nothing was changed: {e}") from e
-        self._migrate()
+        try:
+            _copy_database(prepared.conn, self.conn)
+        except sqlite3.DatabaseError as e:
+            raise StorageError(f"restore failed, nothing was changed: {e}") from e
+        self._set_journal_mode()  # it is part of what was copied
 
     def close(self) -> None:
         try:

@@ -1,6 +1,7 @@
 """Local wall time across daylight-saving changes, and date notations."""
 from __future__ import annotations
 
+import random
 from datetime import datetime, timedelta
 
 import pytest
@@ -46,6 +47,7 @@ def _at(iso: str) -> datetime:
         (WINTER, "06/01/2026 09:00", "2026-06-01T09:00+02:00"),
         # An explicit offset wins.
         (WINTER, "2026-06-01T09:00:00+00:00", "2026-06-01T09:00+00:00"),
+        (WINTER, "2026-06-01 09:00 UTC", "2026-06-01T09:00+00:00"),
         # A wall time that is skipped or repeated uses the offset before the
         # change.
         (WINTER, "2026-03-29 02:30", "2026-03-29T02:30+01:00"),
@@ -58,11 +60,25 @@ def test_parse_when(now, text, expected):
 
 @pytest.mark.parametrize(
     "text", ["2026-13-45", "in 99999999999 days", "31.02.2026", "01.06.", "01.06. 18:00",
-             "01.06.18:00", "Mon 01.06. 18:00", "01.13.2026"],
+             "01.06.18:00", "Mon 01.06. 18:00", "01.13.2026",
+             "2026-06-01 09:00 EST", "9", "10.30", "18,30", "2026", "tomorrow 9"],
 )
 def test_unclear_or_impossible_dates_are_value_errors(text):
     with pytest.raises(ValueError, match="could not parse"):
         parse_when(text)
+
+
+def test_any_text_gives_a_date_or_a_value_error():
+    pieces = ["in", "tomorrow", "today", "01.06.2026", "9:00", "9am", "31", "-1", "0",
+              ".", ":", "/", "T", "Z", "+02:00", "99999999999", "friday", "feb", "é",
+              "\u0660", "\x00", "days", "w", "9999-12-31", "0001-01-01", "1969-12-31"]
+    rng = random.Random(0)
+    for _ in range(3000):
+        text = rng.choice(["", " "]).join(rng.choices(pieces, k=rng.randint(1, 4)))
+        try:
+            assert parse_when(text, now=_at(WINTER)).utcoffset() == timedelta(0), text
+        except ValueError:
+            pass
 
 
 @pytest.mark.parametrize("recurring", ["daily", "weekly", "monthly"])

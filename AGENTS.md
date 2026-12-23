@@ -66,7 +66,8 @@ web/v1.7.1/                 # React companion (single-file; NO build)
   ├── lumos_v1.7_2026-05-20.jsx      # predecessor source
   └── README.md
 .github/workflows/
-  ├── ci.yml                # PRIMARY CI — pytest on Python 3.9–3.12 (required)
+  ├── ci.yml                # PRIMARY CI — pytest on Python 3.9–3.12 (required);
+  │                         #   Windows, macOS and Python 3.14 (not required)
   ├── encoding-guard.yml    # rejects invalid UTF-8 under .github/
   └── zizmor.yml            # workflow security audit (SHA-pinned, gates merge)
 ```
@@ -89,7 +90,8 @@ python -m lumos --help
 ```
 
 CI (`ci.yml`) runs `pytest --cov=lumos` on a **Python 3.9 / 3.10 / 3.11 / 3.12**
-matrix. All four are **required status checks** on `main`.
+matrix. All four are **required status checks** on `main`. The `platforms` job
+repeats the suite on Windows, macOS and Python 3.14; it is not a required check.
 
 ### React web companion (`web/v1.7.1/`) — no build pipeline
 
@@ -128,7 +130,8 @@ matrix. All four are **required status checks** on `main`.
   `__init__.py` (`Lumos`, `Reminder`, `DriveClient`). CLI is `click`-based,
   entry point `lumos.cli:main`. Keep `requires-python = ">=3.9"` compatibility.
 - **Storage:** SQLite under `~/.lumos/`; preserve the WAL +
-  `synchronous=NORMAL` durability/perf tradeoff.
+  `synchronous=NORMAL` durability/perf tradeoff. Exception: SQLite releases
+  with the WAL-reset bug (`storage.wal_is_safe`) use a rollback journal + `FULL`.
 - **Drive:** keep the narrow `drive.file` OAuth scope and the 0600 atomic
   token write; retry transient 429/5xx with exponential backoff + jitter.
   Drive deps are an **optional** extra (`gdrive`) — code must degrade gracefully

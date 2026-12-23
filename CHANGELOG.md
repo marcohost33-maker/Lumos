@@ -8,8 +8,8 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Python package 0.2.0
 
-The database moves to schema 2 on first use. Lumos 0.1.0 does not know it, so back up
-(`lumos backup`) before updating if you may want to go back.
+The database moves to schema 2 on first use. The previous state is kept under
+`~/.lumos/backups/`.
 
 Fixed:
 - Dates on the other side of a daylight-saving change were one hour off (entering
@@ -23,6 +23,12 @@ Fixed:
   as an empty backup. Backups are now checked first, and the previous data is kept as a copy.
 - Restoring had no effect while another process used the database, and a backup could miss the
   newest changes. Both now use SQLite's online backup.
+- `9` and `10.30` were silently read as days of the current month, and an unknown time zone
+  (`09:00 EST`) was ignored. Both are now rejected, and a date in the past gives a note.
+- SQLite up to 3.51.2 can lose data in WAL mode when two processes write at the same moment.
+  Lumos now uses WAL only with a fixed SQLite (3.51.3, 3.50.7, 3.44.6 or later) and a rollback
+  journal otherwise.
+- Redirected output no longer fails on Windows when it contains `✓` or other scripts.
 - `backup --keep` could delete files in the backup folder that merely had `lumos-` in their name.
 - `drive auth --headless` always failed, because the Google library dropped the console flow.
 - Impossible durations (`in 99999999999 days`, a negative snooze) are rejected, and a damaged,
@@ -39,6 +45,10 @@ Changed:
   database path.
 - New data directories and databases are readable by their owner only, and backups no longer
   contain remains of deleted reminders.
+
+### CI
+- The tests also run on Windows, macOS and Python 3.14, against the built package.
+- Dependabot rejected its configuration (two groups without a match rule) and never ran.
 
 ### Fixed
 - Tests are timezone-independent on every OS. The `_set_tz` fixture relied on
