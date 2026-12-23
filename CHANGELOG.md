@@ -8,7 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Python package 0.2.0
 
-The database moves to schema 2 on first use. The previous state is kept under
+The database moves to schema 3 on first use. The previous state is kept under
 `~/.lumos/backups/`.
 
 Fixed:
@@ -36,6 +36,9 @@ Fixed:
   locked or newer database gives a message instead of a traceback.
 
 Added:
+- `lumos notify`: desktop notifications for due reminders on Windows, macOS and Linux, each due
+  date once. See "Notifications" in the README for the scheduler setup.
+- Dates in German (`morgen um 9 Uhr`, `in 2 Tagen`, `am Freitag`), and `in an hour`.
 - Tasks by project (`lumos task`), `lumos agenda` and `lumos recover PROJECT`.
 - `lumos export` as JSON, Markdown or iCalendar.
 - `lumos log`: a hash-chained record of changes that holds no reminder or task text.
@@ -49,7 +52,8 @@ Changed:
 
 ### CI
 - The tests also run on Windows, macOS and Python 3.14, against the built package.
-- Dependabot rejected its configuration (two groups without a match rule) and never ran.
+- Dependabot rejected its configuration (two groups without a match rule) and never ran. Fixed,
+  and the npm part is gone: there is no `package.json` to update.
 
 ### Fixed
 - Tests are timezone-independent on every OS. The `_set_tz` fixture relied on
