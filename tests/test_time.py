@@ -1,6 +1,7 @@
 """Local wall time across daylight-saving changes, and date notations."""
 from __future__ import annotations
 
+import itertools
 import random
 from datetime import datetime, timedelta
 
@@ -45,7 +46,20 @@ def _at(iso: str) -> datetime:
         (WINTER, "Mon 01.06.2026", "2026-06-01T09:00+02:00"),
         (WINTER, "2026.06.01", "2026-06-01T09:00+02:00"),
         (WINTER, "06/01/2026 09:00", "2026-06-01T09:00+02:00"),
+        # Numbers whose meaning is clear.
+        (WINTER, "tomorrow at 9", "2026-01-16T09:00+01:00"),
+        (WINTER, "friday at 10.30", "2026-01-16T10:30+01:00"),
+        (WINTER, "friday at 9 pm", "2026-01-16T21:00+01:00"),
+        (WINTER, "24 Dec at 18", "2026-12-24T18:00+01:00"),
+        (WINTER, "at 06/01/2026", "2026-06-01T09:00+02:00"),
+        (WINTER, "06/01/26", "2026-06-01T09:00+02:00"),
+        (WINTER, "20260601", "2026-06-01T09:00+02:00"),
+        (WINTER, "24th", "2026-01-24T09:00+01:00"),
+        (WINTER, "1 June", "2026-06-01T09:00+02:00"),
+        ("2028-01-15T12:00:00+01:00", "29 Feb", "2028-02-29T09:00+01:00"),
         # An explicit offset wins.
+        (WINTER, "2026-06-01 09:00 UTC+02:00", "2026-06-01T09:00+02:00"),
+        (WINTER, "2026-06-01 09:00 GMT-3", "2026-06-01T09:00-03:00"),
         (WINTER, "2026-06-01T09:00:00+00:00", "2026-06-01T09:00+00:00"),
         (WINTER, "2026-06-01 09:00 UTC", "2026-06-01T09:00+00:00"),
         # A wall time that is skipped or repeated uses the offset before the
@@ -61,7 +75,9 @@ def test_parse_when(now, text, expected):
 @pytest.mark.parametrize(
     "text", ["2026-13-45", "in 99999999999 days", "31.02.2026", "01.06.", "01.06. 18:00",
              "01.06.18:00", "Mon 01.06. 18:00", "01.13.2026",
-             "2026-06-01 09:00 EST", "9", "10.30", "18,30", "2026", "tomorrow 9"],
+             "2026-06-01 09:00 EST", "9", "10.30", "18,30", "2026", "1030", "tomorrow 9",
+             "tomorrow 10.30", "friday 10.30", "friday 10", "24 Dec 18", "30 minutes",
+             "June 2026", "june", "friday 2026", "tomorrow at 25", "9999-06-01"],
 )
 def test_unclear_or_impossible_dates_are_value_errors(text):
     with pytest.raises(ValueError, match="could not parse"):
@@ -79,6 +95,15 @@ def test_any_text_gives_a_date_or_a_value_error():
             assert parse_when(text, now=_at(WINTER)).utcoffset() == timedelta(0), text
         except ValueError:
             pass
+
+
+def test_every_weekday_works_on_every_day():
+    for year, day in itertools.product(range(2026, 2038), (1, 15, 31)):
+        now = _at(f"{year}-01-{day:02}T12:00:00+01:00")
+        for number, name in enumerate(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]):
+            local = _as_local(parse_when(f"{name} 10:15", now=now))
+            assert local.weekday() == number and (local.hour, local.minute) == (10, 15)
+            assert 0 <= (local.date() - now.date()).days < 7
 
 
 @pytest.mark.parametrize("recurring", ["daily", "weekly", "monthly"])

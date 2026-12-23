@@ -12,8 +12,9 @@ import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Iterator
+from urllib.parse import quote
 
 SCHEMA_VERSION = 2
 
@@ -163,6 +164,27 @@ def _copy_database(
     src.backup(dst, progress=give_up_when_locked, sleep=0.05)
 
 
+def _file_uri(path: PurePath) -> str:
+    """SQLite URI. ``Path.as_uri()`` puts a network server where SQLite allows none."""
+    name = quote(path.as_posix(), safe="/:")
+    return f"file://{name}" if name.startswith("/") else f"file:///{name}"
+
+
+def _connect_read_only(path: Path) -> sqlite3.Connection:
+    uri = f"{_file_uri(path)}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master")
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        if Path(f"{path}-wal").exists():
+            raise
+    # Lumos 0.1.0 left its backups in WAL mode. On read-only media, SQLite
+    # opens those only with the promise that nobody writes.
+    return sqlite3.connect(f"{uri}&immutable=1", uri=True)
+
+
 @contextmanager
 def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
     """Open ``path`` read-only after checking it is an intact Lumos database."""
@@ -171,7 +193,7 @@ def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
         raise StorageError(f"no such backup file: {path}")
     conn = None
     try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        conn = _connect_read_only(path)
         result = conn.execute("PRAGMA integrity_check").fetchone()[0]
         if result != "ok":
             raise StorageError(f"backup is damaged: {result}")
@@ -288,11 +310,13 @@ class Storage:
         cur.execute("BEGIN IMMEDIATE")
         try:
             yield cur
-        except BaseException:
-            cur.execute("ROLLBACK")
-            raise
-        else:
             cur.execute("COMMIT")
+        except BaseException:
+            # COMMIT can fail while another process reads, and on a full disk
+            # SQLite has already rolled back by itself.
+            if self.conn.in_transaction:
+                cur.execute("ROLLBACK")
+            raise
         finally:
             cur.close()
 

@@ -124,14 +124,15 @@ def test_unknown_format(app):
         export(app, "xml")
 
 
-def test_failed_overwrite_keeps_the_old_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("step", ["os.fsync", "os.replace"])
+def test_failed_overwrite_keeps_the_old_file(tmp_path, monkeypatch, step):
     path = tmp_path / "x.ics"
     write_file(path, b"old", overwrite=False)
 
-    def full(fd):
+    def full(*args):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr("os.fsync", full)
+    monkeypatch.setattr(step, full)
     with pytest.raises(OSError):
         write_file(path, b"new", overwrite=True)
     with pytest.raises(OSError):
@@ -157,6 +158,9 @@ def test_overwrite_keeps_links_and_permissions(tmp_path):
     write_file(link, b"new", overwrite=True)
     assert link.is_symlink() and shared.read_bytes() == b"new"
     assert shared.stat().st_mode & 0o777 == 0o644
+    shared.unlink()
+    write_file(link, b"again", overwrite=True)
+    assert link.is_symlink() and shared.read_bytes() == b"again"
     write_file("/dev/null", b"new", overwrite=True)
     assert Path("/dev/null").is_char_device()
 

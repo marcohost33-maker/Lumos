@@ -114,3 +114,36 @@ def test_transaction_holds_the_write_lock_from_the_start(tmp_path):
     finally:
         other.close()
         s.close()
+
+
+@pytest.mark.parametrize("wal", [True, False])
+def test_a_failed_commit_leaves_the_storage_usable(tmp_path, monkeypatch, wal):
+    monkeypatch.setattr(storage_module, "wal_is_safe", lambda: wal)
+    s = Storage(tmp_path / "p.db")
+    s.conn.execute("PRAGMA busy_timeout = 50")
+    reader = sqlite3.connect(tmp_path / "p.db")
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM meta").fetchall()
+    insert = "INSERT INTO meta (key, value) VALUES (?, '')"
+    try:
+        with s.transaction() as cur:
+            cur.execute(insert, ("during",))
+        saved = 1
+    except sqlite3.OperationalError as e:
+        assert "locked" in str(e)
+        saved = 0
+    reader.close()
+    assert saved == wal  # only WAL lets a write finish while others read
+    with s.transaction() as cur:
+        cur.execute(insert, ("after",))
+    assert s.conn.execute("SELECT count(*) FROM meta").fetchone()[0] == 2 + saved
+    s.close()
+
+
+def test_a_full_disk_is_reported_as_such(tmp_path):
+    s = Storage(tmp_path / "p.db")
+    s.conn.execute("PRAGMA max_page_count = 1")
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        with s.transaction() as cur:
+            cur.execute("INSERT INTO meta (key, value) VALUES ('x', ?)", ("x" * 10**6,))
+    s.close()

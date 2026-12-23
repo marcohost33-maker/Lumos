@@ -23,8 +23,9 @@ Fixed:
   as an empty backup. Backups are now checked first, and the previous data is kept as a copy.
 - Restoring had no effect while another process used the database, and a backup could miss the
   newest changes. Both now use SQLite's online backup.
-- `9` and `10.30` were silently read as days of the current month, and an unknown time zone
-  (`09:00 EST`) was ignored. Both are now rejected, and a date in the past gives a note.
+- Numbers without a clear meaning were guessed: `friday 10.30` was the 10th, `24 Dec 18` a day in
+  2018. They are now rejected, and `tomorrow at 9` is 09:00. An unknown time zone (`09:00 EST`)
+  was ignored and `UTC+2` read as `UTC-2`. A date in the past gives a note.
 - SQLite up to 3.51.2 can lose data in WAL mode when two processes write at the same moment.
   Lumos now uses WAL only with a fixed SQLite (3.51.3, 3.50.7, 3.44.6 or later) and a rollback
   journal otherwise.

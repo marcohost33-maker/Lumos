@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
+import stat
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -27,14 +27,14 @@ def write_file(path: str | Path, data: bytes, *, overwrite: bool) -> None:
     permissions, and a symbolic link keeps pointing to it.
     """
     path = Path(path)
-    exists = path.exists()
-    if exists and not overwrite:
+    if path.exists() and not overwrite:
         raise FileExistsError(path)
-    if exists and not path.is_file():  # a device or pipe cannot be swapped
+    if path.exists() and not path.is_file():  # a device or pipe cannot be swapped
         path.write_bytes(data)
         return
-    if exists:
+    if overwrite:
         path = path.resolve()
+    mode = path.stat().st_mode if path.exists() else None
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
     claimed = False
     try:
@@ -42,9 +42,7 @@ def write_file(path: str | Path, data: bytes, *, overwrite: bool) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        if exists:
-            shutil.copymode(path, tmp)
-        else:
+        if mode is None:
             # Claim the name first: os.replace() would overwrite silently.
             os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             claimed = True
@@ -54,6 +52,8 @@ def write_file(path: str | Path, data: bytes, *, overwrite: bool) -> None:
         if claimed:
             os.unlink(path)
         raise
+    if mode is not None:
+        os.chmod(path, stat.S_IMODE(mode))
 
 
 def export(app: "Lumos", fmt: str) -> bytes:

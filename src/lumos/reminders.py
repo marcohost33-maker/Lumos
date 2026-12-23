@@ -45,8 +45,11 @@ _DOTTED_RE = re.compile(
     r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{4})(?!\d)|(\d{2})(?![\d:]))?"
 )
 
-# "9" or "10.30" could be a day or a time; dateutil silently picks a day.
-_BARE_NUMBER_RE = re.compile(r"^\d{1,4}$|^\d{1,2}[.,]\d{1,2}$")
+# "at 9", "at 10.30"; not "at 06/01/2026"
+_AT_RE = re.compile(r"\bat\s+(\d{1,2})(?:[.:](\d{2}))?(?![\d.:/-])", re.IGNORECASE)
+# dateutil reads the sign of "UTC+2" the other way round, as POSIX does.
+_UTC_OFFSET_RE = re.compile(r"\b(?:UTC|GMT)\s*(?=[+-]\d)", re.IGNORECASE)
+_ORDINAL_RE = re.compile(r"\d(?:st|nd|rd|th)\b", re.IGNORECASE)
 
 _DEFAULT_HOUR = 9
 
@@ -112,20 +115,43 @@ def _parse_on(text: str, midnight: datetime) -> datetime:
     The default must stay naive: a zone-aware one would stamp *today's* UTC
     offset onto a date that may lie on the other side of a DST change.
     """
-    if _BARE_NUMBER_RE.match(text.strip()):
-        raise ValueError("write a time as 9:00 and a date as 2026-06-01")
     text = _DOTTED_RE.sub(_dotted_to_iso, text)
+    text = _AT_RE.sub(lambda m: f"{m.group(1)}:{m.group(2) or '00'}", text)
+    text = _UTC_OFFSET_RE.sub("", text)
     with warnings.catch_warnings():
         # "09:00 EST" would otherwise be read as 09:00 local time.
         warnings.simplefilter("error", dateutil_parser.UnknownTimezoneWarning)
         try:
             parsed = dateutil_parser.parse(text, default=midnight)
-            probe = dateutil_parser.parse(text, default=midnight.replace(hour=23))
+            given = _fields_in(text, midnight.year)
         except dateutil_parser.UnknownTimezoneWarning:
             raise ValueError("unknown time zone, use an offset like +02:00") from None
-    if parsed.hour != probe.hour:  # no time of day in the text
+    # dateutil takes a number it cannot place for a day, a year or minutes:
+    # "friday 10.30" would be the 10th, "24 Dec 18" a day in 2018.
+    unclear = (
+        ("day" in given) != ("month" in given) and not _ORDINAL_RE.search(text)
+        or "year" in given and "day" not in given
+        or "year" in given and str(parsed.year) not in text and "/" not in text
+        or "minute" in given and "hour" not in given
+    )
+    if unclear:
+        raise ValueError("write a time as 9:00 and a date as 2026-06-01")
+    if "hour" not in given:
         parsed = parsed.replace(hour=_DEFAULT_HOUR)
     return parsed
+
+
+def _fields_in(text: str, year: int) -> set[str]:
+    """The date fields ``text`` sets itself: those that ignore the default.
+
+    The defaults are 14 days apart within their months so that a weekday never
+    falls on the same day, and 400 years apart so that both have 29 February
+    or neither has.
+    """
+    a = dateutil_parser.parse(text, default=datetime(year, 1, 1, 0, 0))
+    b = dateutil_parser.parse(text, default=datetime(year + 400, 3, 15, 23, 59))
+    fields = ("year", "month", "day", "hour", "minute")
+    return {f for f in fields if getattr(a, f) == getattr(b, f)}
 
 
 def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
@@ -156,7 +182,10 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
                 return _ensure_aware(_parse_on(m.group(1), midnight))
 
         # Fallback: dateutil
-        return _ensure_aware(_parse_on(s, _local_midnight(now)))
+        when = _ensure_aware(_parse_on(s, _local_midnight(now)))
+        if when.year >= 9999:  # leaves no room for repetitions
+            raise ValueError("too far in the future")
+        return when
     except (ValueError, OverflowError, OSError) as e:  # OSError: Windows, before 1970
         hint = f" ({e})" if type(e) is ValueError else ""
         raise ValueError(f"could not parse date: {text!r}{hint}") from e

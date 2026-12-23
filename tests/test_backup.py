@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 from click.testing import CliRunner
@@ -223,6 +224,62 @@ def test_upgrade_keeps_reminders_and_a_copy_of_the_old_file(app, tmp_path):
     conn.close()
     app.restore_from_file(copy)
     assert _texts(app) == {"old"}
+
+
+@pytest.mark.parametrize(
+    ("path", "uri"),
+    [
+        (PureWindowsPath(r"C:\Users\a b\l#1%.db"), "file:///C:/Users/a%20b/l%231%25.db"),
+        (PureWindowsPath(r"\\nas\share\l.db"), "file:////nas/share/l.db"),
+        (PurePosixPath("/home/a?b/l.db"), "file:///home/a%3Fb/l.db"),
+    ],
+)
+def test_uri_of_a_backup(path, uri):
+    assert storage_module._file_uri(path) == uri
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows network paths")
+def test_backup_on_a_network_share(app, tmp_path):
+    drive, rest = os.path.splitdrive(tmp_path)
+    share = Path(rf"\\localhost\{drive[0]}${rest}")
+    if not share.exists():
+        pytest.skip("no administrative share")
+    app.reminders.add("x", when="in 1 hour")
+    app.restore_from_file(app.storage.write_backup(share / "b.db"))
+    assert _texts(app) == {"x"}
+
+
+def test_restore_of_an_old_backup_from_a_read_only_folder(app, tmp_path, monkeypatch):
+    folder = tmp_path / "usb"
+    folder.mkdir()
+    path = _sqlite(folder / "v1.db", "PRAGMA journal_mode=WAL;" + V1_SCHEMA)
+    assert [p.name for p in folder.iterdir()] == ["v1.db"]
+    connect = sqlite3.connect
+
+    class Refusing(sqlite3.Connection):
+        """What SQLite does with a WAL file it cannot create a -shm file for."""
+
+        def execute(self, *args):
+            raise sqlite3.OperationalError("unable to open database file")
+
+    def read_only_disk(name, *args, **kwargs):
+        if "usb" in str(name) and "immutable" not in str(name):
+            kwargs["factory"] = Refusing
+        return connect(name, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", read_only_disk)
+    app.restore_from_file(path)
+    assert _texts(app) == {"old"}
+
+
+def test_an_unusable_backup_file_is_removed(app, tmp_path, monkeypatch):
+    def broken(path):
+        raise StorageError("damaged")
+
+    monkeypatch.setattr(storage_module, "open_backup", broken)
+    with pytest.raises(StorageError, match="damaged"):
+        app.storage.write_backup(tmp_path / "b.db")
+    assert not (tmp_path / "b.db").exists()
 
 
 def test_no_copy_without_an_upgrade(config):

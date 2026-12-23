@@ -99,7 +99,7 @@ lumos restore --file ./lumos.db
 |---|---|
 | red | a task is overdue |
 | blue | nothing can be done right now, or no change for 14 days |
-| yellow | something is due within 48 hours, blocked or waiting |
+| yellow | a task is blocked, waiting, or due within 48 hours and not yet in review |
 | green | none of the above |
 | done | no open tasks |
 
