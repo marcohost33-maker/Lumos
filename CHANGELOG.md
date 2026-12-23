@@ -6,10 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Python package 0.2.0
+### Python package 0.3.0
 
-The database moves to schema 3 on first use. The previous state is kept under
-`~/.lumos/backups/`.
+All programs that write to the database must be 0.3.0 or later: 0.2.0 does not know the writer lock.
 
 Fixed:
 - Restoring a backup whose change log was edited replaced the good database. Such a backup is now rejected
@@ -25,6 +24,13 @@ Fixed:
 - `18:30 Uhr 45` was accepted although it gives the minutes twice.
 - With an SQLite version whose WAL mode is unsafe, Lumos kept using WAL while another connection was open. It
   now stops with an error.
+
+### Python package 0.2.0
+
+The database moves to schema 3 on first use. The previous state is kept under
+`~/.lumos/backups/`.
+
+Fixed:
 - Dates on the other side of a daylight-saving change were one hour off (entering
   `2026-06-01 09:00` in winter gave 10:00), and repeating reminders moved by an hour at each
   change. Both now keep local time.

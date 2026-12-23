@@ -153,7 +153,8 @@ path that `command -v lumos` prints, then run
 
 ### Restore and concurrent writes
 
-Use the same local database path and this version for all writers. A private
+Use the same local database path and version 0.3.0 or later for all writers.
+Version 0.2.0 ignores the lock. A private
 `.writer-lock` file serializes Lumos transactions and the restore interval
 from safety copy through replacement. Keep it in place. A competing writer
 can receive an error after one second. Retry after the restore finishes.
@@ -231,7 +232,7 @@ Lumos has two version lines on purpose:
   companion's version line. `v1.7.1` is the web companion release;
   `v1.7.2` is a CI and security hardening of the repository with no
   user-facing change (see `CHANGELOG.md`).
-- **The Python package** has its own version, currently `0.2.0`
+- **The Python package** has its own version, currently `0.3.0`
   (`pyproject.toml`, `lumos.__version__`).
 
 The numbers are not meant to match.

@@ -190,7 +190,7 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
 @contextmanager
 def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
     """Open ``path`` read-only after checking it is an intact Lumos database."""
-    path = Path(path).resolve()
+    path = Path(os.path.abspath(path)).resolve()  # see Storage.__init__
     if not path.is_file():
         raise StorageError(f"no such backup file: {path}")
     conn = None
@@ -227,7 +227,9 @@ class Storage:
     """
 
     def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path).resolve()
+        # abspath first: before Python 3.10, resolve() on Windows leaves the
+        # relative path of a missing file relative.
+        self.db_path = Path(os.path.abspath(db_path)).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # Create the file ourselves so it is private from the first byte;
         # SQLite gives the -wal and -shm files the same permissions.

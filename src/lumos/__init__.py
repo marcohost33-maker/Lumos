@@ -36,7 +36,7 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _BACKUP_FOLDER_NAME = "Lumos Backups"
 _BACKUP_NAME_RE = re.compile(r"lumos-\d{8}T\d{6}Z\.db")
