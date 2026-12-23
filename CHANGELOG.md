@@ -37,7 +37,8 @@ Added:
 Changed:
 - `Lumos.restore_from_drive()` returns the path of the copy of the previous data, no longer the
   database path.
-- New data directories and databases are readable by their owner only.
+- New data directories and databases are readable by their owner only, and backups no longer
+  contain remains of deleted reminders.
 
 ### Fixed
 - Tests are timezone-independent on every OS. The `_set_tz` fixture relied on

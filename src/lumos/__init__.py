@@ -87,7 +87,7 @@ class Lumos:
             pass
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         safety_copy = self.storage.write_backup(
-            self.config.home / "backups" / f"before-restore-{ts}.db"
+            self.config.home / "backups" / f"before-restore-{ts}.db", exact=True
         )
         self.storage.replace_with(path)
         with self.storage.transaction() as cur:

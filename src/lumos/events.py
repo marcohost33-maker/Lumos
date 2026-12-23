@@ -1,8 +1,8 @@
 """Append-only, hash-chained log of every change Lumos makes.
 
 Each entry names *what* happened to *which* record, never the content: no
-reminder text, titles or notes. Deleting a record therefore really removes
-its content, and the log can stay complete.
+reminder text, titles or notes. A deleted record leaves no content behind
+in the log, so the log can stay complete.
 
 What the chain proves, and what it does not
 -------------------------------------------

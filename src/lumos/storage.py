@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -123,6 +124,30 @@ def _copy_database(
     src.backup(dst, progress=give_up_when_locked, sleep=0.05)
 
 
+def _page_size(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA page_size").fetchone()[0]
+
+
+@contextmanager
+def _with_page_size(
+    src: sqlite3.Connection, size: int
+) -> Iterator[sqlite3.Connection]:
+    """``src``, or a temporary copy: a WAL database cannot change its page size."""
+    if _page_size(src) == size:
+        yield src
+        return
+    with tempfile.TemporaryDirectory(prefix="lumos-") as tmp:
+        copy = sqlite3.connect(str(Path(tmp) / "copy.db"), isolation_level=None)
+        try:
+            _copy_database(src, copy)
+            copy.execute("PRAGMA journal_mode = DELETE;")
+            copy.execute(f"PRAGMA page_size = {size};")
+            copy.execute("VACUUM;")
+            yield copy
+        finally:
+            copy.close()
+
+
 @contextmanager
 def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
     """Open ``path`` read-only after checking it is an intact Lumos database."""
@@ -166,7 +191,12 @@ class Storage:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # Create the file ourselves so it is private from the first byte;
         # SQLite gives the -wal and -shm files the same permissions.
-        os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT, 0o600))
+        # Never open an existing one: closing it again would drop the locks of
+        # other connections in this process.
+        try:
+            os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
         self.conn = sqlite3.connect(
             str(self.db_path),
             detect_types=sqlite3.PARSE_DECLTYPES,
@@ -183,6 +213,8 @@ class Storage:
             # https://www.sqlite.org/wal.html
             self.conn.execute("PRAGMA journal_mode = WAL;")
             self.conn.execute("PRAGMA synchronous = NORMAL;")
+            # Overwrite deleted reminders instead of only freeing their space.
+            self.conn.execute("PRAGMA secure_delete = ON;")
             # Modest in-memory cache + temp store for snappier queries.
             self.conn.execute("PRAGMA temp_store = MEMORY;")
             self._migrate()
@@ -230,10 +262,11 @@ class Storage:
         finally:
             cur.close()
 
-    def write_backup(self, dest: str | Path) -> Path:
+    def write_backup(self, dest: str | Path, *, exact: bool = False) -> Path:
         """Write a checked, self-contained copy of the database to ``dest``.
 
-        Refuses to overwrite an existing file.
+        Refuses to overwrite an existing file. ``exact`` copies page by page
+        without checking, which also works for a damaged database.
         """
         dest = Path(dest)
         try:
@@ -249,10 +282,14 @@ class Storage:
                 _copy_database(self.conn, copy)
                 # One plain file, readable even from read-only media.
                 copy.execute("PRAGMA journal_mode = DELETE;")
+                if not exact:
+                    # Leave out remains of deleted entries.
+                    copy.execute("VACUUM;")
             finally:
                 copy.close()
-            with open_backup(dest):
-                pass
+            if not exact:
+                with open_backup(dest):
+                    pass
         except BaseException as e:
             dest.unlink()
             if isinstance(e, sqlite3.DatabaseError):
@@ -269,7 +306,8 @@ class Storage:
         """
         with open_backup(backup) as src:
             try:
-                _copy_database(src, self.conn)
+                with _with_page_size(src, _page_size(self.conn)) as fitting:
+                    _copy_database(fitting, self.conn)
             except sqlite3.DatabaseError as e:
                 raise StorageError(f"restore failed, nothing was changed: {e}") from e
         self._migrate()

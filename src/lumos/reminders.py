@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Iterable, Iterator, Literal, Optional
 
 from dateutil import parser as dateutil_parser
@@ -39,9 +39,10 @@ _REL_RE = re.compile(
 )
 _TOMORROW_RE = re.compile(r"^\s*tomorrow(?:\s+(.*))?$", re.IGNORECASE)
 _TODAY_RE = re.compile(r"^\s*today(?:\s+(.*))?$", re.IGNORECASE)
-# dd.mm. notation is never month-first, but dateutil reads it that way.
-_DOTTED_RE = re.compile(r"^\s*\d{1,2}\.\d{1,2}\.")
-_DOTTED_YEAR_RE = re.compile(r"^\s*\d{1,2}\.\d{1,2}\.(\d{4}|\d{2})\b")
+# dd.mm.yyyy, anywhere in the text. dateutil would read it month-first.
+_DOTTED_RE = re.compile(
+    r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{4})(?!\d)|(\d{2})(?![\d:]))?"
+)
 
 _DEFAULT_HOUR = 9
 
@@ -92,19 +93,22 @@ def _shift(dt: datetime, *, days: int = 0, exact: timedelta = timedelta(0)) -> d
     return _ensure_aware(dt) + exact
 
 
+def _dotted_to_iso(match: re.Match) -> str:
+    day, month, year, short_year = match.groups()
+    if not (year or short_year):
+        raise ValueError("dd.mm. needs a year")
+    return date(int(year or f"20{short_year}"), int(month), int(day)).isoformat()
+
+
 def _parse_on(text: str, midnight: datetime) -> datetime:
     """Parse ``text``; missing date fields come from ``midnight`` (naive local).
 
     The default must stay naive: a zone-aware one would stamp *today's* UTC
     offset onto a date that may lie on the other side of a DST change.
     """
-    dayfirst = bool(_DOTTED_RE.match(text))
-    if dayfirst and not _DOTTED_YEAR_RE.match(text):
-        raise ValueError("dd.mm. needs a year")
-    parsed = dateutil_parser.parse(text, default=midnight, dayfirst=dayfirst)
-    probe = dateutil_parser.parse(
-        text, default=midnight.replace(hour=23), dayfirst=dayfirst
-    )
+    text = _DOTTED_RE.sub(_dotted_to_iso, text)
+    parsed = dateutil_parser.parse(text, default=midnight)
+    probe = dateutil_parser.parse(text, default=midnight.replace(hour=23))
     if parsed.hour != probe.hour:  # no time of day in the text
         parsed = parsed.replace(hour=_DEFAULT_HOUR)
     return parsed
@@ -450,6 +454,7 @@ class ReminderService:
         """
         with self.storage.transaction() as cur:
             existing = self._require(reminder_id)
+            old_rhythm = existing.recurring
             sets: list[str] = []
             params: list = []
 
@@ -487,7 +492,7 @@ class ReminderService:
                 return existing  # nothing to do
 
             fields = [clause.split(" ", 1)[0] for clause in sets]
-            if when is not None or recurring is not self._SENTINEL:
+            if when is not None or existing.recurring != old_rhythm:
                 # A new date or rhythm starts a new series.
                 existing.anchor_at = existing.due_at if existing.recurring else None
                 sets.append("anchor_at = ?")

@@ -39,6 +39,10 @@ def _at(iso: str) -> datetime:
         (WINTER, "01.06.2026 09:00", "2026-06-01T09:00+02:00"),
         (WINTER, "1.6.2026", "2026-06-01T09:00+02:00"),
         (WINTER, "01.06.26", "2026-06-01T09:00+02:00"),
+        (WINTER, "01. 06. 2026 18:00", "2026-06-01T18:00+02:00"),
+        (WINTER, "18:00 01.06.2026", "2026-06-01T18:00+02:00"),
+        (WINTER, "Mon 01.06.2026", "2026-06-01T09:00+02:00"),
+        (WINTER, "2026.06.01", "2026-06-01T09:00+02:00"),
         (WINTER, "06/01/2026 09:00", "2026-06-01T09:00+02:00"),
         # An explicit offset wins.
         (WINTER, "2026-06-01T09:00:00+00:00", "2026-06-01T09:00+00:00"),
@@ -53,7 +57,8 @@ def test_parse_when(now, text, expected):
 
 
 @pytest.mark.parametrize(
-    "text", ["2026-13-45", "in 99999999999 days", "31.02.2026", "01.06.", "01.06. 18:00"]
+    "text", ["2026-13-45", "in 99999999999 days", "31.02.2026", "01.06.", "01.06. 18:00",
+             "01.06.18:00", "Mon 01.06. 18:00", "01.13.2026"],
 )
 def test_unclear_or_impossible_dates_are_value_errors(text):
     with pytest.raises(ValueError, match="could not parse"):
@@ -112,6 +117,14 @@ def test_new_date_or_rhythm_starts_a_new_series(app, clock):
     assert app.reminders.update(r.id, recurring=None).anchor_at is None
     app.reminders.update(r.id, recurring="weekly")
     assert app.reminders.complete(r.id).due_at == _at("2026-01-23T10:00+01:00")
+
+
+def test_setting_the_same_rhythm_again_keeps_the_series(app, clock):
+    clock("2026-01-20T12:00:00+01:00")
+    r = app.reminders.add("rent", when="2026-01-31 09:00", recurring="monthly")
+    app.reminders.complete(r.id)
+    app.reminders.update(r.id, recurring="monthly", text="Rent")
+    assert app.reminders.complete(r.id).due_at == _at("2026-03-31T09:00+02:00")
 
 
 @pytest.mark.parametrize("duration", [{}, {"minutes": -30}, {"days": 10**12}])

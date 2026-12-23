@@ -36,6 +36,13 @@ def _texts(app):
     return {r.text for r in app.reminders.list()}
 
 
+def _intact(app):
+    try:
+        return app.storage.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    except sqlite3.DatabaseError:
+        return False
+
+
 @pytest.fixture
 def backup(app, tmp_path):
     app.reminders.add("from backup", when="in 1 hour")
@@ -127,6 +134,38 @@ def test_unusable_backup_changes_nothing(app, config, backup, spoil):
         app.restore_from_file(backup)
     assert _texts(app) == {"from backup", "newer"}
     assert not (config.home / "backups").exists()
+
+
+def test_restore_repairs_a_partly_damaged_database(app, config, backup):
+    for i in range(200):
+        app.reminders.add(f"filler {i}" * 20, when="in 1 hour")
+    app.close()
+    with open(config.db_path, "r+b") as f:
+        f.seek(config.db_path.stat().st_size // 2 // 4096 * 4096)
+        f.write(b"\xff" * 4096)
+    with Lumos(config=config) as damaged:
+        assert not _intact(damaged)
+        before = damaged.storage.conn.execute("PRAGMA page_count").fetchone()[0]
+        safety_copy = damaged.restore_from_file(backup)
+        assert _texts(damaged) == {"from backup"}
+        assert _intact(damaged)
+    assert safety_copy.stat().st_size == before * 4096
+
+
+def test_restore_accepts_another_page_size(app, backup):
+    _sqlite(backup, "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;")
+    app.restore_from_file(backup)
+    assert _texts(app) == {"from backup"}
+
+
+def test_backup_holds_no_remains_of_deleted_entries(app, tmp_path):
+    keep = app.reminders.add("KEPT", when="in 1 hour")
+    r = app.reminders.add("SECRET" * 2000, when="in 1 hour", notes="SECRET")
+    app.reminders.delete(r.id)
+    data = app.storage.write_backup(tmp_path / "b.db").read_bytes()
+    assert b"KEPT" in data and b"SECRET" not in data
+    app.restore_from_file(tmp_path / "b.db")
+    assert app.reminders.get(keep.id).text == "KEPT"
 
 
 def test_restore_accepts_backups_of_the_previous_schema(app, tmp_path):
