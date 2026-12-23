@@ -56,10 +56,11 @@ src/lumos/                  # PRIMARY package
   ├── reminders.py          # Reminder model + ReminderService
   ├── tasks.py              # Task model + TaskService, recovery view
   ├── export.py             # JSON / Markdown / iCalendar
+  ├── notify.py             # desktop notifications (system tools, no shell)
   └── drive.py              # DriveClient (Google Drive, drive.file scope)
 tests/                      # pytest suite — no network required
   ├── conftest.py
-  └── test_{backup,cli,config,drive,events,export,facade,reminders,storage,tasks,time}.py
+  └── test_{backup,cli,config,drive,events,export,facade,notify,reminders,storage,tasks,time}.py
 web/v1.7.1/                 # React companion (single-file; NO build)
   ├── Lumos-v1.7.1-standalone.html   # prebuilt bundle (~230 KB)
   ├── lumos_v1.7.1_2026-05-20.jsx    # source (~95 KB)

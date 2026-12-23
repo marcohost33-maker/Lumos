@@ -59,6 +59,14 @@ jobs:
           lumos --home ./lumos-home status
           pytest
 
+      # The real system tools, which the tests replace. Linux runners have none.
+      - name: Show a real notification
+        if: runner.os != 'Linux'
+        run: |
+          lumos --home ./lumos-home remind add "Übung 日本 <&> \"\$x\"" --when 2026-01-01
+          lumos --home ./lumos-home notify
+          lumos --home ./lumos-home notify | grep "Nothing new"
+
   test:
     name: pytest (Python ${{ matrix.python-version }})
     # Fest auf 24.04 (2026-12-11): ubuntu-latest ist 26.04, dort liefert setup-python kein 3.9

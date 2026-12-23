@@ -34,19 +34,51 @@ _RECURRING_VALUES = ("daily", "weekly", "monthly")
 # Date parsing
 # --------------------------------------------------------------------------- #
 
+_UNITS = {
+    unit: canonical
+    for canonical, units in {
+        "minute": "minute minutes min mins minuten",
+        "hour": "hour hours h stunde stunden std",
+        "day": "day days d tag tage tagen",
+        "week": "week weeks w woche wochen",
+    }.items()
+    for unit in units.split()
+}
 _REL_RE = re.compile(
-    r"^\s*in\s+(\d+)\s+(minute|minutes|min|mins|hour|hours|h|day|days|d|week|weeks|w)\s*$",
-    re.IGNORECASE,
+    rf"^in\s+(\d+|an?|eine[rm]?)\s+({'|'.join(_UNITS)})$", re.IGNORECASE
 )
-_TOMORROW_RE = re.compile(r"^\s*tomorrow(?:\s+(.*))?$", re.IGNORECASE)
-_TODAY_RE = re.compile(r"^\s*today(?:\s+(.*))?$", re.IGNORECASE)
+_DAY_WORDS = {
+    "today": 0, "heute": 0,
+    "tomorrow": 1, "morgen": 1,
+    "übermorgen": 2, "uebermorgen": 2,
+}
+_DAY_WORD_RE = re.compile(rf"^({'|'.join(_DAY_WORDS)})(?:\s+(.*))?$", re.IGNORECASE)
+
+# German names, for dateutil.
+_WEEKDAYS = {
+    "montag": "monday", "dienstag": "tuesday", "mittwoch": "wednesday",
+    "donnerstag": "thursday", "freitag": "friday", "samstag": "saturday",
+    "sonnabend": "saturday", "sonntag": "sunday",
+}
+_MONTHS = {
+    "januar": "january", "jänner": "january", "februar": "february",
+    "märz": "march", "maerz": "march", "mai": "may", "juni": "june",
+    "juli": "july", "oktober": "october", "dezember": "december",
+}
+_NAMES_RE = re.compile(rf"\b({'|'.join([*_WEEKDAYS, *_MONTHS])})\b", re.IGNORECASE)
+# "am Freitag", "am 01.06.2026" - but not the "am" of "9 am".
+_AM_RE = re.compile(rf"^am\s+|\bam\s+(?={'|'.join(_WEEKDAYS)})", re.IGNORECASE)
+# "9 Uhr", "18.30 Uhr", "18 Uhr 30"
+_UHR_RE = re.compile(
+    r"(?<![\d.:])(\d{1,2})(?:[.:](\d{2}))?\s*uhr\b(?:\s+(\d{2})$)?", re.IGNORECASE
+)
 # dd.mm.yyyy, anywhere in the text. dateutil would read it month-first.
 _DOTTED_RE = re.compile(
     r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{4})(?!\d)|(\d{2})(?![\d:]))?"
 )
 
-# "at 9", "at 10.30"; not "at 06/01/2026"
-_AT_RE = re.compile(r"\bat\s+(\d{1,2})(?:[.:](\d{2}))?(?![\d.:/-])", re.IGNORECASE)
+# "at 9", "um 10.30"; not "at 06/01/2026"
+_AT_RE = re.compile(r"\b(?:at|um)\s+(\d{1,2})(?:[.:](\d{2}))?(?![\d.:/-])", re.IGNORECASE)
 # dateutil reads the sign of "UTC+2" the other way round, as POSIX does.
 _UTC_OFFSET_RE = re.compile(r"\b(?:UTC|GMT)\s*(?=[+-]\d)", re.IGNORECASE)
 _ORDINAL_RE = re.compile(r"\d(?:st|nd|rd|th)\b", re.IGNORECASE)
@@ -163,23 +195,23 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
         raise ValueError("empty date expression")
 
     now = now or _now_utc()
-    s = text.strip()
+    s = _from_german(text.strip())
 
     try:
         # 'in N <unit>'
         m = _REL_RE.match(s)
         if m:
-            days, exact = _unit_to_shift(m.group(2).lower(), int(m.group(1)))
+            n = int(m.group(1)) if m.group(1).isdigit() else 1
+            days, exact = _unit_to_shift(_UNITS[m.group(2).lower()], n)
             return _shift(now, days=days, exact=exact)
 
         # 'tomorrow [time]' / 'today [time]'
-        for regex, offset in ((_TOMORROW_RE, 1), (_TODAY_RE, 0)):
-            m = regex.match(s)
-            if m:
-                midnight = _local_midnight(now, days=offset)
-                if not m.group(1):
-                    return _ensure_aware(midnight.replace(hour=_DEFAULT_HOUR))
-                return _ensure_aware(_parse_on(m.group(1), midnight))
+        m = _DAY_WORD_RE.match(s)
+        if m:
+            midnight = _local_midnight(now, days=_DAY_WORDS[m.group(1).lower()])
+            if not m.group(2):
+                return _ensure_aware(midnight.replace(hour=_DEFAULT_HOUR))
+            return _ensure_aware(_parse_on(m.group(2), midnight))
 
         # Fallback: dateutil
         when = _ensure_aware(_parse_on(s, _local_midnight(now)))
@@ -191,17 +223,23 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
         raise ValueError(f"could not parse date: {text!r}{hint}") from e
 
 
+def _from_german(text: str) -> str:
+    """Rewrite German names and clock times the way dateutil reads them."""
+    names = {**_WEEKDAYS, **_MONTHS}
+    text = _AM_RE.sub("", text)
+    text = _NAMES_RE.sub(lambda m: names[m.group(1).lower()], text)
+    return _UHR_RE.sub(lambda m: f"{m.group(1)}:{m.group(2) or m.group(3) or '00'}", text)
+
+
 def _unit_to_shift(unit: str, n: int) -> tuple[int, timedelta]:
     """(calendar days, exact duration) for ``n`` units."""
-    if unit in ("minute", "minutes", "min", "mins"):
+    if unit == "minute":
         return 0, timedelta(minutes=n)
-    if unit in ("hour", "hours", "h"):
+    if unit == "hour":
         return 0, timedelta(hours=n)
-    if unit in ("day", "days", "d"):
+    if unit == "day":
         return n, timedelta(0)
-    if unit in ("week", "weeks", "w"):
-        return 7 * n, timedelta(0)
-    raise ValueError(f"unknown time unit: {unit}")
+    return 7 * n, timedelta(0)
 
 
 def _occurrence(anchor: datetime, recurring: Recurring, n: int) -> datetime:
@@ -411,6 +449,25 @@ class ReminderService:
 
     def due(self) -> list[Reminder]:
         return self.list(only_due=True)
+
+    def to_notify(self) -> list[Reminder]:
+        """Due reminders whose current due date was not announced yet."""
+        rows = self.storage.conn.execute(
+            "SELECT * FROM reminders WHERE completed_at IS NULL AND due_at <= ?"
+            " AND notified_for IS NOT due_at ORDER BY due_at",
+            (_now_utc().isoformat(),),
+        )
+        return [Reminder.from_row(r) for r in rows]
+
+    def mark_notified(self, reminders: Iterable[Reminder]) -> None:
+        """Do not announce these again until they get a new due date."""
+        with self.storage.transaction() as cur:
+            for r in reminders:
+                # The date that was shown, even if it has changed meanwhile.
+                cur.execute(
+                    "UPDATE reminders SET notified_for = ? WHERE id = ?",
+                    (r.due_at.isoformat(), r.id),
+                )
 
     def __iter__(self) -> Iterator[Reminder]:
         return iter(self.list(include_completed=True))

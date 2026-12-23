@@ -15,6 +15,10 @@ exposed as a Python library and a `lumos` CLI.
 - **Recurring reminders** — `daily`, `weekly`, `monthly`. Monthly clamps
   to month-end (Jan 31 → Feb 28 → Mar 31). Completing rolls forward, and
   09:00 stays 09:00 when daylight saving starts or ends.
+- **Desktop notifications** — `lumos notify` shows what became due, on
+  Windows, macOS and Linux. [Let your system run it](#notifications).
+- **Dates in English or German** — `tomorrow 18:00`, `in 2 weeks`,
+  `morgen um 9 Uhr`, `am 1. Juni 2026`.
 - **Tasks by project** — status, priority, due date and "after task N".
   `lumos agenda` shows what is due, `lumos recover PROJECT` where a project
   stands and what to do next.
@@ -59,6 +63,7 @@ lumos remind add "Pay rent" --when "2026-06-01 09:00" --recurring monthly
 lumos remind list
 lumos remind list --due
 lumos remind today               # everything due before tomorrow
+lumos notify                     # desktop notification for what became due
 lumos remind next                # the soonest reminder
 lumos remind update 1 --text "Pay rent (transfer)" --when "in 1 day"
 lumos remind complete 1
@@ -89,6 +94,49 @@ lumos backup --keep 7            # keep only the 7 most recent backups
 lumos restore <file-id>          # replaces local DB with that backup
 lumos backup --file ./lumos.db   # the same without Drive
 lumos restore --file ./lumos.db
+```
+
+### Notifications
+
+`lumos notify` announces each due date once and then exits, so the system's
+scheduler has to run it. If the computer was off, the next run catches up. It
+marks a reminder as announced once the system has accepted the notification;
+whether you saw it, Lumos cannot know. The reminder stays due until you
+complete or snooze it.
+
+**Windows** (PowerShell, with the `python` that Lumos is installed in; the last
+line keeps it running on battery):
+
+```powershell
+$python = python -c "import sys; print(sys.executable.replace('python.exe', 'pythonw.exe'))"
+Register-ScheduledTask -TaskName "Lumos" `
+  -Action (New-ScheduledTaskAction -Execute $python -Argument "-m lumos notify") `
+  -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)) `
+  -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+```
+
+`Unregister-ScheduledTask -TaskName "Lumos"` removes it again.
+
+**Linux** (needs `notify-send`, on Debian and Ubuntu in `libnotify-bin`): add
+this line with `crontab -e`, using the path that `command -v lumos` prints.
+
+```text
+*/5 * * * * /path/to/lumos notify >/dev/null
+```
+
+**macOS**: save this as `~/Library/LaunchAgents/lumos.notify.plist` with the
+path that `command -v lumos` prints, then run
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lumos.notify.plist`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>lumos.notify</string>
+  <key>ProgramArguments</key>
+  <array><string>/path/to/lumos</string><string>notify</string></array>
+  <key>StartInterval</key><integer>300</integer>
+</dict></plist>
 ```
 
 ### Project status

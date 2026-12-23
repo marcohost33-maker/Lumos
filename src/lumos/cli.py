@@ -12,6 +12,7 @@ import click
 from . import Lumos, __version__
 from .config import Config
 from .export import FORMATS, export, write_file
+from .notify import NotifyError, send, summary
 from .reminders import Reminder, _as_local, _ensure_aware, _local_midnight, _now_utc
 from .storage import StorageError
 from .tasks import OPEN_STATUSES, PRIORITIES, STATUSES, Task
@@ -267,6 +268,28 @@ def remind_today(ctx: click.Context, show_all: bool) -> None:
         return
     for r in items:
         _print_reminder(r)
+
+
+@main.command("notify")
+@click.pass_context
+def notify_cmd(ctx: click.Context) -> None:
+    """Show a desktop notification for reminders that became due.
+
+    Meant to be run every few minutes by the system's scheduler. Each due
+    date is announced once; snoozed and repeating reminders come back.
+    """
+    reminders = _app(ctx).reminders
+    due = reminders.to_notify()
+    if not due:
+        click.echo("Nothing new is due.")
+        return
+    try:
+        send(*summary(due))
+    except NotifyError as e:
+        raise click.ClickException(str(e))
+    # Only now: after a failure the next run tries again.
+    reminders.mark_notified(due)
+    click.echo(f"Notified about {len(due)} reminder(s).")
 
 
 @remind_group.command("update")

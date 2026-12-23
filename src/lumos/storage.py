@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 from typing import Iterator
 from urllib.parse import quote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # sqlite3.SQLITE_BUSY / SQLITE_LOCKED only exist from Python 3.11.
 _SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
@@ -80,6 +80,8 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # The due date the user was last notified about.
+    ("ALTER TABLE reminders ADD COLUMN notified_for TEXT",),
 )
 assert len(_MIGRATIONS) == SCHEMA_VERSION
 

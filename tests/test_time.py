@@ -57,6 +57,27 @@ def _at(iso: str) -> datetime:
         (WINTER, "24th", "2026-01-24T09:00+01:00"),
         (WINTER, "1 June", "2026-06-01T09:00+02:00"),
         ("2028-01-15T12:00:00+01:00", "29 Feb", "2028-02-29T09:00+01:00"),
+        # German.
+        (WINTER, "morgen", "2026-01-16T09:00+01:00"),
+        (WINTER, "Heute 18 Uhr", "2026-01-15T18:00+01:00"),
+        (WINTER, "morgen um 9 Uhr 30", "2026-01-16T09:30+01:00"),
+        (WINTER, "übermorgen um 18.30 Uhr", "2026-01-17T18:30+01:00"),
+        (WINTER, "ÜBERMORGEN", "2026-01-17T09:00+01:00"),
+        (WINTER, "in 2 Tagen", "2026-01-17T14:34:56+01:00"),
+        (WINTER, "in einer Woche", "2026-01-22T14:34:56+01:00"),
+        (WINTER, "in 1 Stunde", "2026-01-15T15:34:56+01:00"),
+        (WINTER, "in 30 Minuten", "2026-01-15T15:04:56+01:00"),
+        (WINTER, "am Freitag um 9:15", "2026-01-16T09:15+01:00"),
+        (WINTER, "Mittwoch 7 Uhr", "2026-01-21T07:00+01:00"),
+        (WINTER, "morgen um 9", "2026-01-16T09:00+01:00"),
+        (WINTER, "am 01.06.2026 um 9 Uhr", "2026-06-01T09:00+02:00"),
+        (WINTER, "1. Juni 2026", "2026-06-01T09:00+02:00"),
+        (WINTER, "9 Uhr 10. März 2026", "2026-03-10T09:00+01:00"),
+        (WINTER, "9 Uhr 10 März 2026", "2026-03-10T09:00+01:00"),
+        (WINTER, "in an hour", "2026-01-15T15:34:56+01:00"),
+        (WINTER, "9 am friday", "2026-01-16T09:00+01:00"),
+        (WINTER, "9 am 2026-06-01", "2026-06-01T09:00+02:00"),
+        (WINTER, "31 may 2026", "2026-05-31T09:00+02:00"),
         # An explicit offset wins.
         (WINTER, "2026-06-01 09:00 UTC+02:00", "2026-06-01T09:00+02:00"),
         (WINTER, "2026-06-01 09:00 GMT-3", "2026-06-01T09:00-03:00"),
@@ -77,7 +98,9 @@ def test_parse_when(now, text, expected):
              "01.06.18:00", "Mon 01.06. 18:00", "01.13.2026",
              "2026-06-01 09:00 EST", "9", "10.30", "18,30", "2026", "1030", "tomorrow 9",
              "tomorrow 10.30", "friday 10.30", "friday 10", "24 Dec 18", "30 minutes",
-             "June 2026", "june", "friday 2026", "tomorrow at 25", "9999-06-01"],
+             "June 2026", "june", "friday 2026", "tomorrow at 25", "9999-06-01",
+             "morgen 9", "nächsten Montag", "heute Abend", "25 Uhr", "1.6.18 Uhr",
+             "in zwei Tagen", "9 Uhr 30 Uhr"],
 )
 def test_unclear_or_impossible_dates_are_value_errors(text):
     with pytest.raises(ValueError, match="could not parse"):
@@ -87,7 +110,8 @@ def test_unclear_or_impossible_dates_are_value_errors(text):
 def test_any_text_gives_a_date_or_a_value_error():
     pieces = ["in", "tomorrow", "today", "01.06.2026", "9:00", "9am", "31", "-1", "0",
               ".", ":", "/", "T", "Z", "+02:00", "99999999999", "friday", "feb", "é",
-              "\u0660", "\x00", "days", "w", "9999-12-31", "0001-01-01", "1969-12-31"]
+              "\u0660", "\x00", "days", "w", "Uhr", "um", "am", "Mai", "Montag", "eine",
+              "Tage", "9999-12-31", "0001-01-01", "1969-12-31"]
     rng = random.Random(0)
     for _ in range(3000):
         text = rng.choice(["", " "]).join(rng.choices(pieces, k=rng.randint(1, 4)))
