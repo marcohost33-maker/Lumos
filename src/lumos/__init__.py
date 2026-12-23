@@ -85,9 +85,13 @@ class Lumos:
         """
         with self.storage.prepare_restore(path) as prepared:
             with prepared.transaction() as cur:
-                EventLog(prepared).append(cur, "restored", "database", None)
-            safety_copy = self.storage.safety_copy("before-restore")
-            self.storage.replace_with(prepared)
+                history = EventLog(prepared)
+                if not history.verify().ok:
+                    raise StorageError("inconsistent event log in backup")
+                history.append(cur, "restored", "database", None)
+            with self.storage.writer_guard():
+                safety_copy = self.storage.safety_copy("before-restore")
+                self.storage.replace_with(prepared)
         return safety_copy
 
     def backup_to_drive(

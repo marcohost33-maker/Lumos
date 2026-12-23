@@ -23,7 +23,7 @@ exposed as a Python library and a `lumos` CLI.
   `lumos agenda` shows what is due, `lumos recover PROJECT` where a project
   stands and what to do next.
 - **Export** — JSON, Markdown, or an `.ics` file for your calendar.
-- **Change log** — every change is recorded in a hash chain, without the
+- **Change log** — reminder and task edits and notification acknowledgements are recorded in a hash chain, without the
   text of your reminders or tasks (`lumos log verify`).
 - **Persistent storage** — local SQLite database under `~/.lumos/`,
   configured with WAL + `synchronous=NORMAL` for a good durability /
@@ -151,6 +151,16 @@ path that `command -v lumos` prints, then run
 | green | none of the above |
 | done | no open tasks |
 
+### Restore and concurrent writes
+
+Use the same local database path and this version for all writers. A private
+`.writer-lock` file serializes Lumos transactions and the restore interval
+from safety copy through replacement. Keep it in place. A competing writer
+can receive an error after one second. Retry after the restore finishes.
+A backup with an inconsistent event chain is rejected before replacement.
+Close older clients and direct SQLite writers before restoring. When an
+unsafe SQLite version cannot leave WAL mode, close all connections and retry.
+
 ### Calendar export
 
 The `.ics` file is a snapshot: import it again after changes. Events keep
@@ -159,6 +169,10 @@ Repeating reminders use local time without a time zone and follow the
 calendar's own zone.
 
 ### What the change log can prove
+
+The log covers application operations. Internal metadata (such as the calendar
+export identifier), external database writes and actual delivery to the screen
+are outside its scope. A restore adopts the backup log and adds a restore event.
 
 `lumos log verify` detects entries that were edited or removed from the
 middle. It cannot detect entries cut off the end, or a chain that was

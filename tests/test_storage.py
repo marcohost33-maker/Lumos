@@ -81,16 +81,21 @@ def test_journal_mode_follows_the_sqlite_version(tmp_path, monkeypatch, safe, ex
     assert modes == expected
 
 
-def test_journal_mode_stays_while_another_process_uses_the_file(tmp_path, monkeypatch):
+def test_unsafe_wal_is_refused_while_another_process_uses_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_module, "wal_is_safe", lambda: True)
     first = Storage(tmp_path / "m.db")
     monkeypatch.setattr(storage_module, "wal_is_safe", lambda: False)
-    second = Storage(tmp_path / "m.db")
     try:
-        assert _modes(second) == ("wal", 1)
-        assert second.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        with pytest.raises(storage_module.StorageError, match="unsafe WAL"):
+            Storage(tmp_path / "m.db")
+        assert _modes(first) == ("wal", 1)
     finally:
         first.close()
+    second = Storage(tmp_path / "m.db")
+    try:
+        assert _modes(second) == ("delete", 2)
+        assert second.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    finally:
         second.close()
 
 

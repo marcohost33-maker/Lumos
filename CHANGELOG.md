@@ -12,6 +12,19 @@ The database moves to schema 3 on first use. The previous state is kept under
 `~/.lumos/backups/`.
 
 Fixed:
+- Restoring a backup whose change log was edited replaced the good database. Such a backup is now rejected
+  before anything is replaced.
+- A safety copy could read a different or empty file when the database path was relative and the working
+  directory changed, or when the file had been moved. The path is now fixed when the database is opened, and
+  the copy fails if it no longer names the same file.
+- Another Lumos process could write between the safety copy and the restore, and that change was lost. A
+  `.writer-lock` file next to the database now keeps writers out during a restore.
+- Confirming an old notification could hide a newer reminder. A confirmation now counts only for the reminder
+  and time that were shown, and it is recorded in the change log.
+- The calendar export moved a whole series by an hour when its first date fell into the spring clock change.
+- `18:30 Uhr 45` was accepted although it gives the minutes twice.
+- With an SQLite version whose WAL mode is unsafe, Lumos kept using WAL while another connection was open. It
+  now stops with an error.
 - Dates on the other side of a daylight-saving change were one hour off (entering
   `2026-06-01 09:00` in winter gave 10:00), and repeating reminders moved by an hour at each
   change. Both now keep local time.

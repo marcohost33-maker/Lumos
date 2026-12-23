@@ -195,9 +195,8 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
         raise ValueError("empty date expression")
 
     now = now or _now_utc()
-    s = _from_german(text.strip())
-
     try:
+        s = _from_german(text.strip())
         # 'in N <unit>'
         m = _REL_RE.match(s)
         if m:
@@ -228,7 +227,13 @@ def _from_german(text: str) -> str:
     names = {**_WEEKDAYS, **_MONTHS}
     text = _AM_RE.sub("", text)
     text = _NAMES_RE.sub(lambda m: names[m.group(1).lower()], text)
-    return _UHR_RE.sub(lambda m: f"{m.group(1)}:{m.group(2) or m.group(3) or '00'}", text)
+    def clock(match: re.Match) -> str:
+        hour, inline, trailing = match.groups()
+        if inline is not None and trailing is not None:
+            raise ValueError("minutes given twice")
+        return f"{hour}:{inline or trailing or '00'}"
+
+    return _UHR_RE.sub(clock, text)
 
 
 def _unit_to_shift(unit: str, n: int) -> tuple[int, timedelta]:
@@ -463,11 +468,15 @@ class ReminderService:
         """Do not announce these again until they get a new due date."""
         with self.storage.transaction() as cur:
             for r in reminders:
-                # The date that was shown, even if it has changed meanwhile.
+                # Late or repeated acknowledgements must not replace a newer one.
                 cur.execute(
-                    "UPDATE reminders SET notified_for = ? WHERE id = ?",
-                    (r.due_at.isoformat(), r.id),
+                    "UPDATE reminders SET notified_for = due_at "
+                    "WHERE id = ? AND due_at = ? AND completed_at IS NULL "
+                    "AND created_at = ? AND text = ? AND notified_for IS NOT due_at",
+                    (r.id, r.due_at.isoformat(), r.created_at.isoformat(), r.text),
                 )
+                if cur.rowcount:
+                    self.events.append(cur, "notified", "reminder", r.id)
 
     def __iter__(self) -> Iterator[Reminder]:
         return iter(self.list(include_completed=True))
