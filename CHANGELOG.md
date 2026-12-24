@@ -22,6 +22,8 @@ Fixed:
   and time that were shown, and it is recorded in the change log.
 - The calendar export moved a whole series by an hour when its first date fell into the spring clock change.
 - `18:30 Uhr 45` was accepted although it gives the minutes twice.
+- Of two times only the last one counted: `tomorrow 9:00 18:00` became 18:00. Two times are now rejected, and
+  so are two dates (`tomorrow 2026-06-01`) and a weekday that does not match the date.
 - With an SQLite version whose WAL mode is unsafe, Lumos kept using WAL while another connection was open. It
   now stops with an error.
 

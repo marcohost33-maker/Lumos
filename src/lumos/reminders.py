@@ -82,6 +82,19 @@ _AT_RE = re.compile(r"\b(?:at|um)\s+(\d{1,2})(?:[.:](\d{2}))?(?![\d.:/-])", re.I
 # dateutil reads the sign of "UTC+2" the other way round, as POSIX does.
 _UTC_OFFSET_RE = re.compile(r"\b(?:UTC|GMT)\s*(?=[+-]\d)", re.IGNORECASE)
 _ORDINAL_RE = re.compile(r"\d(?:st|nd|rd|th)\b", re.IGNORECASE)
+# One clock time as dateutil reads it: "9:00", "9:00:30.5 pm", "9am", "9h30",
+# followed by its offset, whose "02:00" is not a second time.
+_CLOCK_RE = re.compile(
+    r"(?<![\d.:+-])"
+    r"(?P<clock>\d{1,2}(?:(?::\d{2}){1,2}(?:[.,]\d+)?|(?=\s*[ap]m\b)"
+    r"|\s*h(?![a-z])(?:\d{2}(?![\d:.])|\s+\d{1,2}(?![\d:.]|\s*h(?![a-z])|\s*[ap]m\b))?))"
+    r"(?P<half>\s*[ap]m\b)?"
+    r"(?:\s*(?:[a-z]{3,5}\s*)?[+-]\d{1,2}(?::?\d{2})?(?!\d))?",
+    re.IGNORECASE,
+)
+_HALF_RE = re.compile(r"\b[ap]m\b", re.IGNORECASE)
+_FULL_DATE_RE = re.compile(r"(?<!\d)\d{1,4}([-/])\d{1,2}\1\d{1,4}(?!\d)")
+_WORD_RE = re.compile(r"[a-z]+", re.IGNORECASE)
 
 _DEFAULT_HOUR = 9
 
@@ -156,6 +169,10 @@ def _parse_on(text: str, midnight: datetime) -> datetime:
         try:
             parsed = dateutil_parser.parse(text, default=midnight)
             given = _fields_in(text, midnight.year)
+            if _has_second_time(text, midnight.year):
+                raise ValueError("more than one time given")
+            if _has_second_date(text, midnight.year):
+                raise ValueError("more than one date given")
         except dateutil_parser.UnknownTimezoneWarning:
             raise ValueError("unknown time zone, use an offset like +02:00") from None
     # dateutil takes a number it cannot place for a day, a year or minutes:
@@ -168,9 +185,49 @@ def _parse_on(text: str, midnight: datetime) -> datetime:
     )
     if unclear:
         raise ValueError("write a time as 9:00 and a date as 2026-06-01")
+    # dateutil ignores a weekday next to a date, and all weekdays but the last.
+    weekdays = map(dateutil_parser.parserinfo().weekday, _WORD_RE.findall(text))
+    if any(day not in (None, parsed.weekday()) for day in weekdays):
+        raise ValueError("the weekday does not match the date")
     if "hour" not in given:
         parsed = parsed.replace(hour=_DEFAULT_HOUR)
     return parsed
+
+
+def _has_second_time(text: str, year: int) -> bool:
+    """Whether ``text`` still sets the time once its first clock time is gone.
+
+    dateutil keeps the last one: "9:00 18:00" would silently be 18:00.
+    """
+    first = _CLOCK_RE.search(text)
+    if not first:
+        return False
+    rest = _without(first)
+    if _CLOCK_RE.search(rest) or first["half"] and _HALF_RE.search(rest):
+        return True
+    # "9:30 5s" gives each field once, "9:30 30m" the minutes twice.
+    fields = ("hour", "minute", "second")[: len(re.findall(r"\d+", first["clock"]))]
+    return not _fields_left(rest, year).isdisjoint(fields)
+
+
+def _has_second_date(text: str, year: int) -> bool:
+    """The same for a date: the year of a second one would become a time."""
+    first = _FULL_DATE_RE.search(text)
+    if not first:
+        return False
+    rest = _without(first)
+    return bool(_FULL_DATE_RE.search(rest) or _fields_left(rest, year) & {"month", "day"})
+
+
+def _without(match: re.Match) -> str:
+    return f"{match.string[:match.start()]} {match.string[match.end():]}"
+
+
+def _fields_left(rest: str, year: int) -> set[str]:
+    try:
+        return _fields_in(rest, year)
+    except ValueError:  # nothing left, or only a time zone
+        return set()
 
 
 def _fields_in(text: str, year: int) -> set[str]:
@@ -181,8 +238,8 @@ def _fields_in(text: str, year: int) -> set[str]:
     or neither has.
     """
     a = dateutil_parser.parse(text, default=datetime(year, 1, 1, 0, 0))
-    b = dateutil_parser.parse(text, default=datetime(year + 400, 3, 15, 23, 59))
-    fields = ("year", "month", "day", "hour", "minute")
+    b = dateutil_parser.parse(text, default=datetime(year + 400, 3, 15, 23, 59, 59))
+    fields = ("year", "month", "day", "hour", "minute", "second")
     return {f for f in fields if getattr(a, f) == getattr(b, f)}
 
 
@@ -210,7 +267,10 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
             midnight = _local_midnight(now, days=_DAY_WORDS[m.group(1).lower()])
             if not m.group(2):
                 return _ensure_aware(midnight.replace(hour=_DEFAULT_HOUR))
-            return _ensure_aware(_parse_on(m.group(2), midnight))
+            parsed = _parse_on(m.group(2), midnight)
+            if parsed.date() != midnight.date():  # "tomorrow 2026-06-01"
+                raise ValueError("more than one date given")
+            return _ensure_aware(parsed)
 
         # Fallback: dateutil
         when = _ensure_aware(_parse_on(s, _local_midnight(now)))
