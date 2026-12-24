@@ -248,6 +248,15 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
 
     Raises :class:`ValueError` for unparseable input.
     """
+    return _ensure_aware(_parse_stated(text, now))
+
+
+def _parse_stated(text: str, now: Optional[datetime] = None) -> datetime:
+    """The date as it was stated: naive local wall time, or an exact instant.
+
+    The two differ for a time that a change to summer time skips: converted
+    to UTC, "02:30" is gone and only the 03:30 that replaces it remains.
+    """
     if not text or not text.strip():
         raise ValueError("empty date expression")
 
@@ -259,24 +268,28 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
         if m:
             n = int(m.group(1)) if m.group(1).isdigit() else 1
             days, exact = _unit_to_shift(_UNITS[m.group(2).lower()], n)
-            return _shift(now, days=days, exact=exact)
+            if not days:
+                return _shift(now, exact=exact)
+            stated = _as_local(now).replace(tzinfo=None) + timedelta(days=days)
+            _ensure_aware(stated)  # raises if out of range
+            return stated
 
         # 'tomorrow [time]' / 'today [time]'
         m = _DAY_WORD_RE.match(s)
         if m:
             midnight = _local_midnight(now, days=_DAY_WORDS[m.group(1).lower()])
             if not m.group(2):
-                return _ensure_aware(midnight.replace(hour=_DEFAULT_HOUR))
+                return midnight.replace(hour=_DEFAULT_HOUR)
             parsed = _parse_on(m.group(2), midnight)
             if parsed.date() != midnight.date():  # "tomorrow 2026-06-01"
                 raise ValueError("more than one date given")
-            return _ensure_aware(parsed)
+            return parsed
 
         # Fallback: dateutil
-        when = _ensure_aware(_parse_on(s, _local_midnight(now)))
-        if when.year >= 9999:  # leaves no room for repetitions
+        stated = _parse_on(s, _local_midnight(now))
+        if _ensure_aware(stated).year >= 9999:  # leaves no room for repetitions
             raise ValueError("too far in the future")
-        return when
+        return stated
     except (ValueError, OverflowError, OSError) as e:  # OSError: Windows, before 1970
         hint = f" ({e})" if type(e) is ValueError else ""
         raise ValueError(f"could not parse date: {text!r}{hint}") from e
@@ -314,7 +327,14 @@ def _occurrence(anchor: datetime, recurring: Recurring, n: int) -> datetime:
     previous occurrence instead would lose the day after a short month
     (31 Jan -> 28 Feb -> 28 Mar).
     """
-    wall = _as_local(anchor).replace(tzinfo=None)
+    # An explicit LOCAL_TZ marks the second 02:30 in autumn, the system zone
+    # does not. fold=0 makes both name the first one.
+    wall = _as_local(anchor).replace(tzinfo=None, fold=0)
+    return _ensure_aware(_repeat(wall, recurring, n))
+
+
+def _repeat(wall: datetime, recurring: Recurring, n: int) -> datetime:
+    """``wall`` moved by ``n`` repetitions, in naive local time."""
     if recurring == "daily":
         wall += timedelta(days=n)
     elif recurring == "weekly":
@@ -326,7 +346,26 @@ def _occurrence(anchor: datetime, recurring: Recurring, n: int) -> datetime:
         wall = wall.replace(year=year, month=month, day=day)
     else:
         raise ValueError(f"unknown recurrence: {recurring}")
-    return _ensure_aware(wall)
+    return wall
+
+
+def _series_anchor(stated: datetime, recurring: Recurring) -> datetime:
+    """Start of the series whose first due date was ``stated``.
+
+    A clock time skipped on that date by a change to summer time cannot be
+    stored as an instant. An earlier repetition that has it stands in, so that
+    02:30 is 03:30 on that one day only.
+    """
+    if stated.tzinfo is not None:
+        return _ensure_aware(stated)
+    n = 0
+    while True:
+        wall = _repeat(stated, recurring, n)
+        exists = _as_local(wall).replace(tzinfo=None) == wall
+        # A month without the 31st would lose the day.
+        if exists and (recurring != "monthly" or wall.day == stated.day):
+            return _ensure_aware(wall)
+        n -= 1
 
 
 def next_occurrence(anchor: datetime, recurring: Recurring, after: datetime) -> datetime:
@@ -364,7 +403,8 @@ class Reminder:
     recurring: Optional[Recurring] = None
     notes: Optional[str] = None
     # Start of the repetition. Differs from due_at once a reminder was snoozed
-    # or a monthly one was clamped to a short month.
+    # or a monthly one was clamped to a short month, and lies before the first
+    # due date if a change to summer time skipped that one's clock time.
     anchor_at: Optional[datetime] = None
 
     @property
@@ -414,6 +454,18 @@ class Reminder:
         )
 
 
+def _stated_due(r: Reminder) -> datetime:
+    """``r.due_at``, as local wall time where its series gives the clock time.
+
+    On the day of a change to summer time the two differ: 02:30 is due at 03:30.
+    """
+    if r.anchor_at:
+        wall = datetime.combine(_as_local(r.due_at).date(), _as_local(r.anchor_at).time())
+        if _ensure_aware(wall) == r.due_at:
+            return wall
+    return r.due_at
+
+
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
@@ -439,10 +491,8 @@ class ReminderService:
         if not text or not text.strip():
             raise ValueError("reminder text must not be empty")
 
-        if isinstance(when, datetime):
-            due_at = _ensure_aware(when)
-        else:
-            due_at = parse_when(when)
+        stated = when if isinstance(when, datetime) else _parse_stated(when)
+        due_at = _ensure_aware(stated)
 
         rec = self._validate_recurring(recurring)
 
@@ -452,7 +502,7 @@ class ReminderService:
             due_at=due_at,
             recurring=rec,
             notes=notes,
-            anchor_at=due_at if rec else None,
+            anchor_at=_series_anchor(stated, rec) if rec else None,
         )
         with self.storage.transaction() as cur:
             cur.execute(
@@ -462,7 +512,10 @@ class ReminderService:
                      anchor_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (*reminder.to_row(), due_at.isoformat() if rec else None),
+                (
+                    *reminder.to_row(),
+                    reminder.anchor_at.isoformat() if reminder.anchor_at else None,
+                ),
             )
             reminder.id = cur.lastrowid
             self.events.append(cur, "created", "reminder", reminder.id)
@@ -625,6 +678,7 @@ class ReminderService:
         with self.storage.transaction() as cur:
             existing = self._require(reminder_id)
             old_rhythm = existing.recurring
+            stated = _stated_due(existing)
             sets: list[str] = []
             params: list = []
 
@@ -636,9 +690,8 @@ class ReminderService:
                 existing.text = text.strip()
 
             if when is not None:
-                new_due = (
-                    _ensure_aware(when) if isinstance(when, datetime) else parse_when(when)
-                )
+                stated = when if isinstance(when, datetime) else _parse_stated(when)
+                new_due = _ensure_aware(stated)
                 sets.append("due_at = ?")
                 params.append(new_due.isoformat())
                 existing.due_at = new_due
@@ -664,7 +717,9 @@ class ReminderService:
             fields = [clause.split(" ", 1)[0] for clause in sets]
             if when is not None or existing.recurring != old_rhythm:
                 # A new date or rhythm starts a new series.
-                existing.anchor_at = existing.due_at if existing.recurring else None
+                existing.anchor_at = (
+                    _series_anchor(stated, existing.recurring) if existing.recurring else None
+                )
                 sets.append("anchor_at = ?")
                 params.append(
                     existing.anchor_at.isoformat() if existing.anchor_at else None
