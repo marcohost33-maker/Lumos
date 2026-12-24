@@ -184,10 +184,13 @@ def test_restore_repairs_a_partly_damaged_database(app, config, backup):
 
 
 @pytest.mark.parametrize("wal", [True, False])
-def test_restore_accepts_another_page_size(config, backup, monkeypatch, wal):
+def test_restore_accepts_another_page_size(config, backup, monkeypatch, wal, app):
+    app.close()  # let the simulated SQLite version select its own journal mode
     _sqlite(backup, "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;")
     monkeypatch.setattr(storage_module, "wal_is_safe", lambda: wal)
     with Lumos(config=config) as app:
+        mode = app.storage.conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode == ("wal" if wal else "delete")
         try:
             app.restore_from_file(backup)
         except StorageError as e:
@@ -375,3 +378,65 @@ def test_cli_backup_and_restore_with_a_local_file(app, tmp_path):
     assert _texts(app) == {"one"}
     assert run("restore", "--yes").exit_code == 2
     assert run("backup", "--file", path, "--keep", "3").exit_code == 2
+
+
+def test_reject_inconsistent_history_before_restore(app, tmp_path):
+    app.reminders.add("old", when="in 2 hours")
+    path = app.storage.write_backup(tmp_path / "broken.db")
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE events SET action = 'changed' WHERE seq = 1")
+    db.close()
+    app.reminders.add("new", when="in 3 hours")
+    before = app.events.verify()
+    with pytest.raises(StorageError, match="event log"):
+        app.restore_from_file(path)
+    assert app.events.verify() == before
+    assert {r.text for r in app.reminders.list()} == {"old", "new"}
+
+
+def test_relative_database_stays_bound_after_chdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "other").mkdir()
+    store = Storage("local.db")
+    try:
+        monkeypatch.chdir(tmp_path / "other")
+        path = store.safety_copy("check")
+        with storage_module.open_backup(path):
+            assert path.parent == tmp_path / "backups"
+        assert not Path("local.db").exists()
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX rename of open database")
+@pytest.mark.parametrize("replace", [False, True])
+def test_safety_copy_fails_if_path_no_longer_names_open_db(app, tmp_path, replace):
+    app.reminders.add("original data", when="in 1 hour")
+    path = app.storage.db_path
+    path.rename(path.with_suffix(".saved"))
+    if replace:
+        path.write_bytes(b"")
+    target = tmp_path / "private-copy.db"
+    with pytest.raises(StorageError):
+        app.storage.write_backup(target, exact=True)
+    assert not target.exists()
+    assert path.exists() == replace
+
+
+def test_backup_closes_destination_if_second_connect_fails(app, tmp_path, monkeypatch):
+    original = sqlite3.connect
+    active = []
+    target = tmp_path / "test-incomplete.db"
+
+    def connect(*args, **kwargs):
+        if active:
+            raise sqlite3.OperationalError("second connection failed")
+        active.append(original(*args, **kwargs))
+        return active[0]
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(StorageError):
+        app.storage.write_backup(target, exact=True)
+    assert not target.exists()
+    with pytest.raises(sqlite3.ProgrammingError):
+        active[0].execute("SELECT 1")

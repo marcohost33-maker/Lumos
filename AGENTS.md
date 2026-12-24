@@ -38,14 +38,14 @@ priority_when_in_conflict: 1
 - **Visibility:** **PUBLIC** — `marcohost33-maker/Lumos` is one of several public
   Coworkerz repos. Treat everything here as world-readable (see §Don't).
 - **KANON anchor:** `APP-LUMOS` in the internal app registry (not public).
-- **Versions (dual, intentional — not a bug):** CLI `pyproject.version = 0.2.0`;
+- **Versions (dual, intentional — not a bug):** CLI `pyproject.version = 0.3.0`;
   web companion `v1.7.1`. The git-tag lineage and the package version need not
   match; do not "fix" one to the other.
 
 ## Repository layout
 
 ```
-pyproject.toml              # Python package metadata (name=lumos, v0.2.0, MIT)
+pyproject.toml              # Python package metadata (name=lumos, v0.3.0, MIT)
 src/lumos/                  # PRIMARY package
   ├── __init__.py           # public API: Lumos, Reminder, DriveClient
   ├── __main__.py           # `python -m lumos`

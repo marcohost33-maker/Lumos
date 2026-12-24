@@ -36,7 +36,7 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _BACKUP_FOLDER_NAME = "Lumos Backups"
 _BACKUP_NAME_RE = re.compile(r"lumos-\d{8}T\d{6}Z\.db")
@@ -85,9 +85,13 @@ class Lumos:
         """
         with self.storage.prepare_restore(path) as prepared:
             with prepared.transaction() as cur:
-                EventLog(prepared).append(cur, "restored", "database", None)
-            safety_copy = self.storage.safety_copy("before-restore")
-            self.storage.replace_with(prepared)
+                history = EventLog(prepared)
+                if not history.verify().ok:
+                    raise StorageError("inconsistent event log in backup")
+                history.append(cur, "restored", "database", None)
+            with self.storage.writer_guard():
+                safety_copy = self.storage.safety_copy("before-restore")
+                self.storage.replace_with(prepared)
         return safety_copy
 
     def backup_to_drive(

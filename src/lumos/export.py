@@ -200,6 +200,11 @@ def _reminder_events(r: Reminder, instance: str) -> Iterator[str]:
     if start != r.due_at:
         # Snoozed: the postponed occurrence stands alone, the series follows.
         yield from _event(f"snoozed-{uid}", _utc(r.due_at), r.text, r.notes)
+    # A spring-forward gap shifts only this occurrence. Starting the
+    # RRULE at the adjusted clock time would shift every later reminder.
+    if _as_local(start).time() != _as_local(anchor).time():
+        yield from _event(f"gap-{_utc(start)}-{uid}", _utc(start), r.text, r.notes)
+        start = next_occurrence(anchor, r.recurring, start)
     # Local time without a zone, so 09:00 stays 09:00 all year.
     local = _as_local(start).strftime("%Y%m%dT%H%M%S")
     yield from _event(uid, local, r.text, r.notes, _rrule(r))

@@ -6,6 +6,25 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Python package 0.3.0
+
+All programs that write to the database must be 0.3.0 or later: 0.2.0 does not know the writer lock.
+
+Fixed:
+- Restoring a backup whose change log was edited replaced the good database. Such a backup is now rejected
+  before anything is replaced.
+- A safety copy could read a different or empty file when the database path was relative and the working
+  directory changed, or when the file had been moved. The path is now fixed when the database is opened, and
+  the copy fails if it no longer names the same file.
+- Another Lumos process could write between the safety copy and the restore, and that change was lost. A
+  `.writer-lock` file next to the database now keeps writers out during a restore.
+- Confirming an old notification could hide a newer reminder. A confirmation now counts only for the reminder
+  and time that were shown, and it is recorded in the change log.
+- The calendar export moved a whole series by an hour when its first date fell into the spring clock change.
+- `18:30 Uhr 45` was accepted although it gives the minutes twice.
+- With an SQLite version whose WAL mode is unsafe, Lumos kept using WAL while another connection was open. It
+  now stops with an error.
+
 ### Python package 0.2.0
 
 The database moves to schema 3 on first use. The previous state is kept under

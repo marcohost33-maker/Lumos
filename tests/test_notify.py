@@ -164,3 +164,31 @@ def test_runs_without_a_console(tmp_path):
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+def test_notification_is_logged_once_and_late_ack_cannot_overwrite(app, clock):
+    clock("2026-01-15T10:00:00+00:00")
+    r = app.reminders.add("private note", when="2026-01-15 08:00")
+    old = app.reminders.to_notify()
+    app.reminders.update(r.id, when="2026-01-15 09:00")
+    current = app.reminders.to_notify()
+    app.reminders.mark_notified(current)
+    app.reminders.mark_notified(current)
+    app.reminders.mark_notified(old)
+    assert app.reminders.to_notify() == []
+    ack = [e for e in app.events.tail() if e.action == "notified"]
+    assert [(e.kind, e.object_id, e.data) for e in ack] == [("reminder", r.id, {})]
+    assert app.events.verify().ok
+
+
+def test_old_receipt_cannot_hide_replacement_after_restore(app, tmp_path, clock):
+    clock("2026-01-15T10:00:00+00:00")
+    baseline = app.storage.write_backup(tmp_path / "empty.db")
+    app.reminders.add("first", when="2026-01-15 09:00")
+    old = app.reminders.to_notify()
+    app.restore_from_file(baseline)
+    new = app.reminders.add("second", when="2026-01-15 09:00")
+    assert new.id == old[0].id and new.due_at == old[0].due_at
+    app.reminders.mark_notified(old)
+    assert [r.text for r in app.reminders.to_notify()] == ["second"]
+    assert not any(e.action == "notified" for e in app.events.tail())

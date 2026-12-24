@@ -10,7 +10,7 @@ import os
 import sqlite3
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 from typing import Iterator
@@ -190,7 +190,7 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
 @contextmanager
 def open_backup(path: str | Path) -> Iterator[sqlite3.Connection]:
     """Open ``path`` read-only after checking it is an intact Lumos database."""
-    path = Path(path).resolve()
+    path = Path(os.path.abspath(path)).resolve()  # see Storage.__init__
     if not path.is_file():
         raise StorageError(f"no such backup file: {path}")
     conn = None
@@ -227,7 +227,9 @@ class Storage:
     """
 
     def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
+        # abspath first: before Python 3.10, resolve() on Windows leaves the
+        # relative path of a missing file relative.
+        self.db_path = Path(os.path.abspath(db_path)).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # Create the file ourselves so it is private from the first byte;
         # SQLite gives the -wal and -shm files the same permissions.
@@ -237,6 +239,7 @@ class Storage:
             os.close(os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
         except FileExistsError:
             pass
+        self._opened_file = self.db_path.stat()
         self.conn = sqlite3.connect(
             str(self.db_path),
             detect_types=sqlite3.PARSE_DECLTYPES,
@@ -277,9 +280,11 @@ class Storage:
                 self.conn.execute("PRAGMA busy_timeout = 0;")
                 active = self.conn.execute(f"PRAGMA journal_mode = {wanted}").fetchone()[0]
             except sqlite3.OperationalError:
-                pass  # keep the current mode, the next start tries again
+                active = self.conn.execute("PRAGMA journal_mode").fetchone()[0]
             finally:
                 self.conn.execute("PRAGMA busy_timeout = 5000;")
+        if wanted == "delete" and active == "wal":
+            raise StorageError("unsafe WAL is still active; close other connections and retry")
         # With WAL, synchronous=NORMAL is the sweet spot per SQLite's own
         # guidance: a transaction committed immediately before a power loss
         # may roll back, but the database stays intact. A rollback journal
@@ -305,7 +310,41 @@ class Storage:
             )
 
     @contextmanager
+    def writer_guard(self) -> Iterator[None]:
+        """Serialize cooperating writers across the two backup operations.
+
+        The backup API needs a destination outside a transaction. Use a
+        separate, empty SQLite file for the lock only. Never unlink it, as
+        other connections may already refer to the same file.
+        """
+        path = self.db_path.resolve()
+        lock_path = path.with_name(path.name + ".writer-lock")
+        try:
+            os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise StorageError(f"cannot create writer lock: {exc}") from exc
+        try:
+            guard = sqlite3.connect(str(lock_path), isolation_level=None, timeout=1.0)
+        except sqlite3.Error as exc:
+            raise StorageError(f"cannot open writer lock: {exc}") from exc
+        try:
+            try:
+                guard.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise StorageError(f"cannot acquire writer lock: {exc}") from exc
+            yield
+        finally:
+            guard.close()  # rolls back the empty transaction, releasing the lock
+
+    @contextmanager
     def transaction(self) -> Iterator[sqlite3.Cursor]:
+        with self.writer_guard(), self._transaction() as cur:
+            yield cur
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Cursor]:
         cur = self.conn.cursor()
         # IMMEDIATE takes the write lock up front, so what a transaction reads
         # cannot be changed by another process before it writes.
@@ -339,20 +378,30 @@ class Storage:
             raise StorageError(f"backup file already exists: {dest}") from None
         except OSError as e:
             raise StorageError(f"cannot write backup: {e}") from e
-        try:
-            copy = sqlite3.connect(str(dest), isolation_level=None)
-            # A connection cannot be copied while it writes, as during an upgrade.
-            source = sqlite3.connect(str(self.db_path), isolation_level=None)
+        def check_source() -> None:
             try:
+                same = os.path.samestat(self._opened_file, self.db_path.stat())
+            except OSError as exc:
+                raise StorageError("backup source unavailable") from exc
+            if not same:
+                raise StorageError("backup source changed")
+
+        try:
+            check_source()
+            # Read through a separate connection during migration. Do not create
+            # a replacement database if the original path has disappeared.
+            uri = f"{_file_uri(self.db_path)}?mode=ro"
+            with closing(sqlite3.connect(str(dest), isolation_level=None)) as copy, closing(
+                sqlite3.connect(uri, uri=True, isolation_level=None)
+            ) as source:
+                check_source()
                 _copy_database(source, copy)
+                check_source()
                 # One plain file, readable even from read-only media.
                 copy.execute("PRAGMA journal_mode = DELETE;")
                 if not exact:
                     # Leave out remains of deleted entries.
                     copy.execute("VACUUM;")
-            finally:
-                source.close()
-                copy.close()
             if not exact:
                 with open_backup(dest):
                     pass
