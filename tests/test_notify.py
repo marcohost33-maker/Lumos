@@ -181,6 +181,23 @@ def test_notification_is_logged_once_and_late_ack_cannot_overwrite(app, clock):
     assert app.events.verify().ok
 
 
+@pytest.mark.parametrize("change", [
+    lambda reminders, i: reminders.update(i, when="2026-01-15 09:00"),
+    lambda reminders, i: reminders.snooze(i, minutes=5),
+    lambda reminders, i: reminders.complete(i),  # rolls to the next day
+    lambda reminders, i: reminders.update(i, text="other"),
+], ids=["new date", "snoozed", "rolled", "new text"])
+def test_late_ack_does_not_hide_the_changed_reminder(app, clock, change):
+    clock("2026-01-15T10:00:00+00:00")
+    r = app.reminders.add("x", when="2026-01-15 08:00", recurring="daily")
+    old = app.reminders.to_notify()
+    change(app.reminders, r.id)
+    clock("2026-01-16T10:00:00+00:00")
+    app.reminders.mark_notified(old)
+    assert [x.id for x in app.reminders.to_notify()] == [r.id]
+    assert not any(e.action == "notified" for e in app.events.tail())
+
+
 def test_old_receipt_cannot_hide_replacement_after_restore(app, tmp_path, clock):
     clock("2026-01-15T10:00:00+00:00")
     baseline = app.storage.write_backup(tmp_path / "empty.db")
