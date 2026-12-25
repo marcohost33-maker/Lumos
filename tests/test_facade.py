@@ -254,3 +254,18 @@ def test_backup_with_keep_invokes_prune(config: Config):
         # Only one backup left, and it's the newest.
         survivors = [m["modifiedTime"] for m in stub.meta.values()]
         assert len(survivors) == 1
+
+
+def test_prune_never_deletes_files_lumos_did_not_name(config: Config):
+    with Lumos(config=config) as app:
+        stub = _StubDriveWithFolderListing()
+        _patch_drive(app, stub)
+        folder_id = _stub_with_n_existing_backups(stub, 3)
+        for name in ("lumos-notes.txt", "my lumos-20260501T000000Z.db"):
+            stub.meta[name] = {"id": name, "name": name, "modifiedTime": "2020"}
+        app._prune_backups(folder_id, keep=1)
+        assert {m["name"] for m in stub.meta.values()} == {
+            "lumos-20260502T000000Z.db",
+            "lumos-notes.txt",
+            "my lumos-20260501T000000Z.db",
+        }

@@ -1,54 +1,8 @@
-# Dependabot — npm + github-actions
+# Dependabot — github-actions only: the web companion has no package.json.
 # Docs: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 # Grouping syntax: https://github.blog/changelog/2026-02-24-...
 version: 2
 updates:
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "Europe/Zurich"
-    # Cooldown: ignore releases younger than N days, so a just-published
-    # (possibly compromised) version is not pulled in immediately. (zizmor: dependabot-cooldown)
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 8
-    groups:
-      react:
-        patterns:
-          - "react"
-          - "react-dom"
-          - "@types/react"
-          - "@types/react-dom"
-      vite:
-        patterns:
-          - "vite"
-          - "@vitejs/*"
-          - "vite-plugin-*"
-          - "vitest"
-      testing:
-        patterns:
-          - "@playwright/*"
-          - "@testing-library/*"
-          - "jsdom"
-      npm-minor-and-patch:
-        applies-to: version-updates
-        update-types:
-          - "minor"
-          - "patch"
-      npm-security:
-        applies-to: security-updates
-        patterns:
-          - "*"   # a group needs a match rule; applies-to alone is rejected
-    commit-message:
-      prefix: "deps"
-      include: "scope"
-    labels:
-      - "dependencies"
-      - "npm"
-
   # pip: keeps the hash-pinned Playwright of the browser gate (requirements-web-browser.txt)
   # current; Dependabot rewrites pins and hashes together. `allow` keeps it away from the
   # package's own ranges in pyproject.toml (requires-python >= 3.9 must stay intact).

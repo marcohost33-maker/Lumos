@@ -31,22 +31,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run zizmor
-        # zizmor exits non-zero bei Findings -> dieser Step GATET die CI (rot = blockt merge).
-        env:
-          # [2026-05-23] zizmor impostor-check needs authenticated GH API
-          # (60/h -> 1000/h). Without this: false-positive rate-limit errors.
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Zwei Durchgaenge derselben gepinnten Action (2026-12-11):
+      #
+      # 1. SARIF -> Code Scanning (Dashboard). Mit `advanced-security: true` ruft die
+      #    Action zizmor mit `--format=sarif` auf, schreibt nach ${RUNNER_TEMP}/zizmor
+      #    und laedt selbst hoch (action.sh + action.yml @5f14fd0). Im SARIF-Modus
+      #    endet zizmor auch bei Befunden mit exit 0 -- dieser Schritt GATET NICHT.
+      #    Gemessen mit dem originalen action.sh und zizmor 1.25.2 (= "latest" dieser
+      #    Action-Version): vergifteter Workflow mit template-injection -> exit 0.
+      #    Bis 2026-12-11 war das der einzige Schritt; der Kommentar "GATET die CI"
+      #    stimmte nicht, und der eigene Upload-Schritt (hashFiles('zizmor.sarif'))
+      #    lief nie, weil die Datei dort nicht entsteht.
+      # 2. Gate. `advanced-security: false` + `annotations: true` -> `--format=github`;
+      #    derselbe vergiftete Workflow -> exit 14, sauberer Stand -> exit 0.
+      #
+      # Token: die Action reicht ihr Input `token` (Default github.token) als GH_TOKEN
+      # an zizmor weiter; ein GH_TOKEN im Step-env wird von action.sh nicht gelesen.
+      - name: Run zizmor (SARIF -> Code Scanning, gatet nicht)
         uses: zizmorcore/zizmor-action@5f14fd08f7cf1cb1609c1e344975f152c7ee938d  # v0.5.6
         with:
           persona: regular
+          advanced-security: true
 
-      - name: Upload SARIF
-        # Only run if zizmor actually produced a SARIF, and tolerate the
-        # upload failing on private repos without GitHub Advanced Security.
-        if: ${{ !cancelled() && hashFiles('zizmor.sarif') != '' }}
-        continue-on-error: true
-        uses: github/codeql-action/upload-sarif@7211b7c8077ea37d8641b6271f6a365a22a5fbfa  # v4.36.0
+      - name: Gate zizmor (Annotationen, rot bei Befunden)
+        if: ${{ !cancelled() }}
+        uses: zizmorcore/zizmor-action@5f14fd08f7cf1cb1609c1e344975f152c7ee938d  # v0.5.6
         with:
-          sarif_file: zizmor.sarif
-          category: zizmor
+          persona: regular
+          advanced-security: false
+          annotations: true

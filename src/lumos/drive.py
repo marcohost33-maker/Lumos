@@ -67,6 +67,9 @@ DOWNLOAD_CHUNK_SIZE = 4 * 1024 * 1024
 # single-shot upload avoids the extra round-trip.
 RESUMABLE_THRESHOLD = 5 * 1024 * 1024
 
+# Local port for ``authenticate(headless=True)``.
+HEADLESS_AUTH_PORT = 8765
+
 # Retry tunables — match Google's published guidance.
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_RETRIES = 5
@@ -213,8 +216,9 @@ class DriveClient:
     def authenticate(self, *, headless: bool = False) -> None:
         """Run the OAuth flow if needed and cache credentials.
 
-        ``headless=True`` uses the console flow instead of opening a
-        browser — useful on remote machines.
+        ``headless=True`` prints the sign-in URL instead of opening a
+        browser. Google redirects to a local port afterwards, so on a remote
+        machine that port must be forwarded (e.g. ``ssh -L``).
         """
         self._service = self._build_service(force=True, headless=headless)
 
@@ -266,10 +270,11 @@ class DriveClient:
             flow = InstalledAppFlow.from_client_secrets_file(
                 str(self.config.credentials_path), SCOPES
             )
-            if headless:
-                creds = flow.run_console()
-            else:
-                creds = flow.run_local_server(port=0)
+            # A fixed port in headless mode, so it can be forwarded up front.
+            creds = flow.run_local_server(
+                port=HEADLESS_AUTH_PORT if headless else 0,
+                open_browser=not headless,
+            )
             refreshed = True
 
         if refreshed:

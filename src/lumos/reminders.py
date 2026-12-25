@@ -7,16 +7,23 @@ All due dates are stored as timezone-aware UTC ISO-8601 strings.
     * absolute UTC:    ``2026-06-01T09:00:00+00:00``
     * relative:        ``in 2 hours``, ``in 30 minutes``, ``in 3 days``
     * tomorrow / today + optional time:  ``tomorrow 9am``, ``today 18:00``
+    * dotted dates are day-first:  ``01.06.2026`` is 1 June
+
+A date without a time means 09:00 local. Everything a person states as a
+date or a clock time is resolved as *local wall time on that date*, so
+"09:00" stays 09:00 across daylight-saving changes.
 """
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Iterable, Iterator, Literal, Optional
 
 from dateutil import parser as dateutil_parser
 
+from .events import EventLog
 from .storage import Storage
 
 Recurring = Literal["daily", "weekly", "monthly"]
@@ -27,12 +34,69 @@ _RECURRING_VALUES = ("daily", "weekly", "monthly")
 # Date parsing
 # --------------------------------------------------------------------------- #
 
+_UNITS = {
+    unit: canonical
+    for canonical, units in {
+        "minute": "minute minutes min mins minuten",
+        "hour": "hour hours h stunde stunden std",
+        "day": "day days d tag tage tagen",
+        "week": "week weeks w woche wochen",
+    }.items()
+    for unit in units.split()
+}
 _REL_RE = re.compile(
-    r"^\s*in\s+(\d+)\s+(minute|minutes|min|mins|hour|hours|h|day|days|d|week|weeks|w)\s*$",
+    rf"^in\s+(\d+|an?|eine[rm]?)\s+({'|'.join(_UNITS)})$", re.IGNORECASE
+)
+_DAY_WORDS = {
+    "today": 0, "heute": 0,
+    "tomorrow": 1, "morgen": 1,
+    "übermorgen": 2, "uebermorgen": 2,
+}
+_DAY_WORD_RE = re.compile(rf"^({'|'.join(_DAY_WORDS)})(?:\s+(.*))?$", re.IGNORECASE)
+
+# German names, for dateutil.
+_WEEKDAYS = {
+    "montag": "monday", "dienstag": "tuesday", "mittwoch": "wednesday",
+    "donnerstag": "thursday", "freitag": "friday", "samstag": "saturday",
+    "sonnabend": "saturday", "sonntag": "sunday",
+}
+_MONTHS = {
+    "januar": "january", "jänner": "january", "februar": "february",
+    "märz": "march", "maerz": "march", "mai": "may", "juni": "june",
+    "juli": "july", "oktober": "october", "dezember": "december",
+}
+_NAMES_RE = re.compile(rf"\b({'|'.join([*_WEEKDAYS, *_MONTHS])})\b", re.IGNORECASE)
+# "am Freitag", "am 01.06.2026" - but not the "am" of "9 am".
+_AM_RE = re.compile(rf"^am\s+|\bam\s+(?={'|'.join(_WEEKDAYS)})", re.IGNORECASE)
+# "9 Uhr", "18.30 Uhr", "18 Uhr 30"
+_UHR_RE = re.compile(
+    r"(?<![\d.:])(\d{1,2})(?:[.:](\d{2}))?\s*uhr\b(?:\s+(\d{2})$)?", re.IGNORECASE
+)
+# dd.mm.yyyy, anywhere in the text. dateutil would read it month-first.
+_DOTTED_RE = re.compile(
+    r"(?<![\d.])(\d{1,2})\.\s*(\d{1,2})\.(?:\s*(\d{4})(?!\d)|(\d{2})(?![\d:]))?"
+)
+
+# "at 9", "um 10.30"; not "at 06/01/2026"
+_AT_RE = re.compile(r"\b(?:at|um)\s+(\d{1,2})(?:[.:](\d{2}))?(?![\d.:/-])", re.IGNORECASE)
+# dateutil reads the sign of "UTC+2" the other way round, as POSIX does.
+_UTC_OFFSET_RE = re.compile(r"\b(?:UTC|GMT)\s*(?=[+-]\d)", re.IGNORECASE)
+_ORDINAL_RE = re.compile(r"\d(?:st|nd|rd|th)\b", re.IGNORECASE)
+# One clock time as dateutil reads it: "9:00", "9:00:30.5 pm", "9am", "9h30",
+# followed by its offset, whose "02:00" is not a second time.
+_CLOCK_RE = re.compile(
+    r"(?<![\d.:+-])"
+    r"(?P<clock>\d{1,2}(?:(?::\d{2}){1,2}(?:[.,]\d+)?|(?=\s*[ap]m\b)"
+    r"|\s*h(?![a-z])(?:\d{2}(?![\d:.])|\s+\d{1,2}(?![\d:.]|\s*h(?![a-z])|\s*[ap]m\b))?))"
+    r"(?P<half>\s*[ap]m\b)?"
+    r"(?:\s*(?:[a-z]{3,5}\s*)?[+-]\d{1,2}(?::?\d{2})?(?!\d))?",
     re.IGNORECASE,
 )
-_TOMORROW_RE = re.compile(r"^\s*tomorrow(?:\s+(.*))?$", re.IGNORECASE)
-_TODAY_RE = re.compile(r"^\s*today(?:\s+(.*))?$", re.IGNORECASE)
+_HALF_RE = re.compile(r"\b[ap]m\b", re.IGNORECASE)
+_FULL_DATE_RE = re.compile(r"(?<!\d)\d{1,4}([-/])\d{1,2}\1\d{1,4}(?!\d)")
+_WORD_RE = re.compile(r"[a-z]+", re.IGNORECASE)
+
+_DEFAULT_HOUR = 9
 
 
 def _now_utc() -> datetime:
@@ -47,9 +111,19 @@ LOCAL_TZ: tzinfo | None = None
 
 def _as_local(dt: datetime) -> datetime:
     """Aware datetime -> local zone; a naive one is read as local wall time."""
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=LOCAL_TZ) if LOCAL_TZ is not None else dt.astimezone()
-    return dt.astimezone(LOCAL_TZ)
+    if dt.tzinfo is not None:
+        return dt.astimezone(LOCAL_TZ)
+    local = _in_local_zone(dt)
+    if local.astimezone(timezone.utc).astimezone(LOCAL_TZ).replace(tzinfo=None) != dt:
+        # Skipped by a change to summer time. Python versions disagree on
+        # these; use the offset before the change, as RFC 5545 does.
+        before = _in_local_zone(dt - timedelta(days=1)).utcoffset()
+        local = dt.replace(tzinfo=timezone(before)).astimezone(LOCAL_TZ)
+    return local
+
+
+def _in_local_zone(naive: datetime) -> datetime:
+    return naive.replace(tzinfo=LOCAL_TZ) if LOCAL_TZ else naive.astimezone()
 
 
 def _ensure_aware(dt: datetime) -> datetime:
@@ -60,14 +134,113 @@ def _ensure_aware(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _parse_time_fragment(fragment: str | None, base: datetime) -> datetime:
-    """Combine a ``HH:MM`` / ``9am`` style fragment with ``base``."""
-    if not fragment:
-        # Default to 09:00 local time if no time given.
-        local_base = _as_local(base)
-        return local_base.replace(hour=9, minute=0, second=0, microsecond=0)
-    parsed = dateutil_parser.parse(fragment, default=_as_local(base))
+def _local_midnight(now: datetime, *, days: int = 0) -> datetime:
+    """Naive local midnight of ``now``'s date, shifted by ``days``."""
+    wall = _as_local(now).replace(tzinfo=None)
+    return wall.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days)
+
+
+def _shift(dt: datetime, *, days: int = 0, exact: timedelta = timedelta(0)) -> datetime:
+    """Move ``dt`` by calendar days (same wall time) plus an exact duration."""
+    if days:
+        dt = _ensure_aware(_as_local(dt).replace(tzinfo=None) + timedelta(days=days))
+    return _ensure_aware(dt) + exact
+
+
+def _dotted_to_iso(match: re.Match) -> str:
+    day, month, year, short_year = match.groups()
+    if not (year or short_year):
+        raise ValueError("dd.mm. needs a year")
+    return date(int(year or f"20{short_year}"), int(month), int(day)).isoformat()
+
+
+def _parse_on(text: str, midnight: datetime) -> datetime:
+    """Parse ``text``; missing date fields come from ``midnight`` (naive local).
+
+    The default must stay naive: a zone-aware one would stamp *today's* UTC
+    offset onto a date that may lie on the other side of a DST change.
+    """
+    text = _DOTTED_RE.sub(_dotted_to_iso, text)
+    text = _AT_RE.sub(lambda m: f"{m.group(1)}:{m.group(2) or '00'}", text)
+    text = _UTC_OFFSET_RE.sub("", text)
+    with warnings.catch_warnings():
+        # "09:00 EST" would otherwise be read as 09:00 local time.
+        warnings.simplefilter("error", dateutil_parser.UnknownTimezoneWarning)
+        try:
+            parsed = dateutil_parser.parse(text, default=midnight)
+            given = _fields_in(text, midnight.year)
+            if _has_second_time(text, midnight.year):
+                raise ValueError("more than one time given")
+            if _has_second_date(text, midnight.year):
+                raise ValueError("more than one date given")
+        except dateutil_parser.UnknownTimezoneWarning:
+            raise ValueError("unknown time zone, use an offset like +02:00") from None
+    # dateutil takes a number it cannot place for a day, a year or minutes:
+    # "friday 10.30" would be the 10th, "24 Dec 18" a day in 2018.
+    unclear = (
+        ("day" in given) != ("month" in given) and not _ORDINAL_RE.search(text)
+        or "year" in given and "day" not in given
+        or "year" in given and str(parsed.year) not in text and "/" not in text
+        or "minute" in given and "hour" not in given
+    )
+    if unclear:
+        raise ValueError("write a time as 9:00 and a date as 2026-06-01")
+    # dateutil ignores a weekday next to a date, and all weekdays but the last.
+    weekdays = map(dateutil_parser.parserinfo().weekday, _WORD_RE.findall(text))
+    if any(day not in (None, parsed.weekday()) for day in weekdays):
+        raise ValueError("the weekday does not match the date")
+    if "hour" not in given:
+        parsed = parsed.replace(hour=_DEFAULT_HOUR)
     return parsed
+
+
+def _has_second_time(text: str, year: int) -> bool:
+    """Whether ``text`` still sets the time once its first clock time is gone.
+
+    dateutil keeps the last one: "9:00 18:00" would silently be 18:00.
+    """
+    first = _CLOCK_RE.search(text)
+    if not first:
+        return False
+    rest = _without(first)
+    if _CLOCK_RE.search(rest) or first["half"] and _HALF_RE.search(rest):
+        return True
+    # "9:30 5s" gives each field once, "9:30 30m" the minutes twice.
+    fields = ("hour", "minute", "second")[: len(re.findall(r"\d+", first["clock"]))]
+    return not _fields_left(rest, year).isdisjoint(fields)
+
+
+def _has_second_date(text: str, year: int) -> bool:
+    """The same for a date: the year of a second one would become a time."""
+    first = _FULL_DATE_RE.search(text)
+    if not first:
+        return False
+    rest = _without(first)
+    return bool(_FULL_DATE_RE.search(rest) or _fields_left(rest, year) & {"month", "day"})
+
+
+def _without(match: re.Match) -> str:
+    return f"{match.string[:match.start()]} {match.string[match.end():]}"
+
+
+def _fields_left(rest: str, year: int) -> set[str]:
+    try:
+        return _fields_in(rest, year)
+    except ValueError:  # nothing left, or only a time zone
+        return set()
+
+
+def _fields_in(text: str, year: int) -> set[str]:
+    """The date fields ``text`` sets itself: those that ignore the default.
+
+    The defaults are 14 days apart within their months so that a weekday never
+    falls on the same day, and 400 years apart so that both have 29 February
+    or neither has.
+    """
+    a = dateutil_parser.parse(text, default=datetime(year, 1, 1, 0, 0))
+    b = dateutil_parser.parse(text, default=datetime(year + 400, 3, 15, 23, 59, 59))
+    fields = ("year", "month", "day", "hour", "minute", "second")
+    return {f for f in fields if getattr(a, f) == getattr(b, f)}
 
 
 def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
@@ -75,66 +248,136 @@ def parse_when(text: str, *, now: Optional[datetime] = None) -> datetime:
 
     Raises :class:`ValueError` for unparseable input.
     """
+    return _ensure_aware(_parse_stated(text, now))
+
+
+def _parse_stated(text: str, now: Optional[datetime] = None) -> datetime:
+    """The date as it was stated: naive local wall time, or an exact instant.
+
+    The two differ for a time that a change to summer time skips: converted
+    to UTC, "02:30" is gone and only the 03:30 that replaces it remains.
+    """
     if not text or not text.strip():
         raise ValueError("empty date expression")
 
     now = now or _now_utc()
-    s = text.strip()
-
-    # 'in N <unit>'
-    m = _REL_RE.match(s)
-    if m:
-        n = int(m.group(1))
-        unit = m.group(2).lower()
-        delta = _unit_to_delta(unit, n)
-        return _ensure_aware(now + delta)
-
-    # 'tomorrow [time]' / 'today [time]'
-    m = _TOMORROW_RE.match(s)
-    if m:
-        base = (_as_local(now) + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        return _ensure_aware(_parse_time_fragment(m.group(1), base))
-
-    m = _TODAY_RE.match(s)
-    if m:
-        base = _as_local(now).replace(hour=0, minute=0, second=0, microsecond=0)
-        return _ensure_aware(_parse_time_fragment(m.group(1), base))
-
-    # Fallback: dateutil
     try:
-        parsed = dateutil_parser.parse(s, default=_as_local(now))
-    except (ValueError, OverflowError) as e:
-        raise ValueError(f"could not parse date: {text!r}") from e
-    return _ensure_aware(parsed)
+        s = _from_german(text.strip())
+        # 'in N <unit>'
+        m = _REL_RE.match(s)
+        if m:
+            n = int(m.group(1)) if m.group(1).isdigit() else 1
+            days, exact = _unit_to_shift(_UNITS[m.group(2).lower()], n)
+            if not days:
+                return _shift(now, exact=exact)
+            stated = _as_local(now).replace(tzinfo=None) + timedelta(days=days)
+            _ensure_aware(stated)  # raises if out of range
+            return stated
+
+        # 'tomorrow [time]' / 'today [time]'
+        m = _DAY_WORD_RE.match(s)
+        if m:
+            midnight = _local_midnight(now, days=_DAY_WORDS[m.group(1).lower()])
+            if not m.group(2):
+                return midnight.replace(hour=_DEFAULT_HOUR)
+            parsed = _parse_on(m.group(2), midnight)
+            if parsed.date() != midnight.date():  # "tomorrow 2026-06-01"
+                raise ValueError("more than one date given")
+            return parsed
+
+        # Fallback: dateutil
+        stated = _parse_on(s, _local_midnight(now))
+        if _ensure_aware(stated).year >= 9999:  # leaves no room for repetitions
+            raise ValueError("too far in the future")
+        return stated
+    except (ValueError, OverflowError, OSError) as e:  # OSError: Windows, before 1970
+        hint = f" ({e})" if type(e) is ValueError else ""
+        raise ValueError(f"could not parse date: {text!r}{hint}") from e
 
 
-def _unit_to_delta(unit: str, n: int) -> timedelta:
-    if unit in ("minute", "minutes", "min", "mins"):
-        return timedelta(minutes=n)
-    if unit in ("hour", "hours", "h"):
-        return timedelta(hours=n)
-    if unit in ("day", "days", "d"):
-        return timedelta(days=n)
-    if unit in ("week", "weeks", "w"):
-        return timedelta(weeks=n)
-    raise ValueError(f"unknown time unit: {unit}")
+def _from_german(text: str) -> str:
+    """Rewrite German names and clock times the way dateutil reads them."""
+    names = {**_WEEKDAYS, **_MONTHS}
+    text = _AM_RE.sub("", text)
+    text = _NAMES_RE.sub(lambda m: names[m.group(1).lower()], text)
+    def clock(match: re.Match) -> str:
+        hour, inline, trailing = match.groups()
+        if inline is not None and trailing is not None:
+            raise ValueError("minutes given twice")
+        return f"{hour}:{inline or trailing or '00'}"
+
+    return _UHR_RE.sub(clock, text)
 
 
-def _add_recurrence(dt: datetime, recurring: Recurring) -> datetime:
+def _unit_to_shift(unit: str, n: int) -> tuple[int, timedelta]:
+    """(calendar days, exact duration) for ``n`` units."""
+    if unit == "minute":
+        return 0, timedelta(minutes=n)
+    if unit == "hour":
+        return 0, timedelta(hours=n)
+    if unit == "day":
+        return n, timedelta(0)
+    return 7 * n, timedelta(0)
+
+
+def _occurrence(anchor: datetime, recurring: Recurring, n: int) -> datetime:
+    """The ``n``-th repetition of a series that starts at ``anchor``.
+
+    Always counted from the anchor, in local wall time. Stepping from the
+    previous occurrence instead would lose the day after a short month
+    (31 Jan -> 28 Feb -> 28 Mar).
+    """
+    # An explicit LOCAL_TZ marks the second 02:30 in autumn, the system zone
+    # does not. fold=0 makes both name the first one.
+    wall = _as_local(anchor).replace(tzinfo=None, fold=0)
+    return _ensure_aware(_repeat(wall, recurring, n))
+
+
+def _repeat(wall: datetime, recurring: Recurring, n: int) -> datetime:
+    """``wall`` moved by ``n`` repetitions, in naive local time."""
     if recurring == "daily":
-        return dt + timedelta(days=1)
-    if recurring == "weekly":
-        return dt + timedelta(weeks=1)
-    if recurring == "monthly":
-        # Add roughly one month while staying valid (e.g. Jan 31 → Feb 28).
-        year = dt.year + (1 if dt.month == 12 else 0)
-        month = 1 if dt.month == 12 else dt.month + 1
-        # Clamp the day to the last valid day of the target month.
-        day = min(dt.day, _last_day_of_month(year, month))
-        return dt.replace(year=year, month=month, day=day)
-    raise ValueError(f"unknown recurrence: {recurring}")
+        wall += timedelta(days=n)
+    elif recurring == "weekly":
+        wall += timedelta(weeks=n)
+    elif recurring == "monthly":
+        months = wall.year * 12 + wall.month - 1 + n
+        year, month = months // 12, months % 12 + 1
+        day = min(wall.day, _last_day_of_month(year, month))
+        wall = wall.replace(year=year, month=month, day=day)
+    else:
+        raise ValueError(f"unknown recurrence: {recurring}")
+    return wall
+
+
+def _series_anchor(stated: datetime, recurring: Recurring) -> datetime:
+    """Start of the series whose first due date was ``stated``.
+
+    A clock time skipped on that date by a change to summer time cannot be
+    stored as an instant. An earlier repetition that has it stands in, so that
+    02:30 is 03:30 on that one day only.
+    """
+    if stated.tzinfo is not None:
+        return _ensure_aware(stated)
+    n = 0
+    while True:
+        wall = _repeat(stated, recurring, n)
+        exists = _as_local(wall).replace(tzinfo=None) == wall
+        # A month without the 31st would lose the day.
+        if exists and (recurring != "monthly" or wall.day == stated.day):
+            return _ensure_aware(wall)
+        n -= 1
+
+
+def next_occurrence(anchor: datetime, recurring: Recurring, after: datetime) -> datetime:
+    """First occurrence of the series strictly later than ``after``."""
+    # Start just below the answer so years-old series need no long walk.
+    days = max(0, (after - anchor).days)
+    n = max(0, days // {"daily": 1, "weekly": 7, "monthly": 31}[recurring] - 1)
+    while True:
+        candidate = _occurrence(anchor, recurring, n)
+        if candidate > after:
+            return candidate
+        n += 1
 
 
 def _last_day_of_month(year: int, month: int) -> int:
@@ -159,6 +402,10 @@ class Reminder:
     completed_at: Optional[datetime] = None
     recurring: Optional[Recurring] = None
     notes: Optional[str] = None
+    # Start of the repetition. Differs from due_at once a reminder was snoozed
+    # or a monthly one was clamped to a short month, and lies before the first
+    # due date if a change to summer time skipped that one's clock time.
+    anchor_at: Optional[datetime] = None
 
     @property
     def is_due(self) -> bool:
@@ -192,6 +439,9 @@ class Reminder:
             else None,
             recurring=row["recurring"],
             notes=row["notes"],
+            anchor_at=datetime.fromisoformat(row["anchor_at"])
+            if row["anchor_at"]
+            else None,
         )
 
     def __str__(self) -> str:
@@ -204,6 +454,18 @@ class Reminder:
         )
 
 
+def _stated_due(r: Reminder) -> datetime:
+    """``r.due_at``, as local wall time where its series gives the clock time.
+
+    On the day of a change to summer time the two differ: 02:30 is due at 03:30.
+    """
+    if r.anchor_at:
+        wall = datetime.combine(_as_local(r.due_at).date(), _as_local(r.anchor_at).time())
+        if _ensure_aware(wall) == r.due_at:
+            return wall
+    return r.due_at
+
+
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
@@ -214,6 +476,7 @@ class ReminderService:
 
     def __init__(self, storage: Storage) -> None:
         self.storage = storage
+        self.events = EventLog(storage)
 
     # ---- create ----------------------------------------------------------- #
 
@@ -228,10 +491,8 @@ class ReminderService:
         if not text or not text.strip():
             raise ValueError("reminder text must not be empty")
 
-        if isinstance(when, datetime):
-            due_at = _ensure_aware(when)
-        else:
-            due_at = parse_when(when)
+        stated = when if isinstance(when, datetime) else _parse_stated(when)
+        due_at = _ensure_aware(stated)
 
         rec = self._validate_recurring(recurring)
 
@@ -241,17 +502,23 @@ class ReminderService:
             due_at=due_at,
             recurring=rec,
             notes=notes,
+            anchor_at=_series_anchor(stated, rec) if rec else None,
         )
         with self.storage.transaction() as cur:
             cur.execute(
                 """
                 INSERT INTO reminders
-                    (text, due_at, created_at, completed_at, recurring, notes)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (text, due_at, created_at, completed_at, recurring, notes,
+                     anchor_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                reminder.to_row(),
+                (
+                    *reminder.to_row(),
+                    reminder.anchor_at.isoformat() if reminder.anchor_at else None,
+                ),
             )
             reminder.id = cur.lastrowid
+            self.events.append(cur, "created", "reminder", reminder.id)
         return reminder
 
     @staticmethod
@@ -301,6 +568,29 @@ class ReminderService:
     def due(self) -> list[Reminder]:
         return self.list(only_due=True)
 
+    def to_notify(self) -> list[Reminder]:
+        """Due reminders whose current due date was not announced yet."""
+        rows = self.storage.conn.execute(
+            "SELECT * FROM reminders WHERE completed_at IS NULL AND due_at <= ?"
+            " AND notified_for IS NOT due_at ORDER BY due_at",
+            (_now_utc().isoformat(),),
+        )
+        return [Reminder.from_row(r) for r in rows]
+
+    def mark_notified(self, reminders: Iterable[Reminder]) -> None:
+        """Do not announce these again until they get a new due date."""
+        with self.storage.transaction() as cur:
+            for r in reminders:
+                # Late or repeated acknowledgements must not replace a newer one.
+                cur.execute(
+                    "UPDATE reminders SET notified_for = due_at "
+                    "WHERE id = ? AND due_at = ? AND completed_at IS NULL "
+                    "AND created_at = ? AND text = ? AND notified_for IS NOT due_at",
+                    (r.id, r.due_at.isoformat(), r.created_at.isoformat(), r.text),
+                )
+                if cur.rowcount:
+                    self.events.append(cur, "notified", "reminder", r.id)
+
     def __iter__(self) -> Iterator[Reminder]:
         return iter(self.list(include_completed=True))
 
@@ -312,55 +602,58 @@ class ReminderService:
         Returns the resulting reminder (the rescheduled one for recurring
         items, or the just-completed one otherwise).
         """
-        existing = self._require(reminder_id)
-        if existing.completed_at is not None:
-            return existing
+        # Read inside the write transaction: two processes completing the same
+        # recurring reminder must not both roll the same occurrence.
+        with self.storage.transaction() as cur:
+            existing = self._require(reminder_id)
+            if existing.completed_at is not None:
+                return existing
 
-        now = _now_utc()
-        if existing.recurring:
-            new_due = _add_recurrence(existing.due_at, existing.recurring)
-            # Roll forward past 'now' for very stale reminders. Cap the
-            # number of skip iterations so a malformed recurrence (e.g.
-            # one that doesn't advance) can never spin forever.
-            for _ in range(10_000):
-                if new_due > now:
-                    break
-                new_due = _add_recurrence(new_due, existing.recurring)
-            else:  # pragma: no cover - defensive
-                raise RuntimeError(
-                    f"recurrence {existing.recurring!r} failed to advance past now"
+            now = _now_utc()
+            if existing.recurring:
+                existing.due_at = next_occurrence(
+                    existing.anchor_at or existing.due_at,
+                    existing.recurring,
+                    max(now, existing.due_at),
                 )
-            with self.storage.transaction() as cur:
                 cur.execute(
                     "UPDATE reminders SET due_at = ? WHERE id = ?",
-                    (new_due.isoformat(), reminder_id),
+                    (existing.due_at.isoformat(), reminder_id),
                 )
-            existing.due_at = new_due
-            return existing
+                self.events.append(cur, "rolled", "reminder", reminder_id)
+                return existing
 
-        with self.storage.transaction() as cur:
             cur.execute(
                 "UPDATE reminders SET completed_at = ? WHERE id = ?",
                 (now.isoformat(), reminder_id),
             )
+            self.events.append(cur, "completed", "reminder", reminder_id)
         existing.completed_at = now
         return existing
 
     def snooze(self, reminder_id: int, *, minutes: int = 0, hours: int = 0,
                days: int = 0) -> Reminder:
-        if minutes == 0 and hours == 0 and days == 0:
-            raise ValueError("snooze requires a non-zero duration")
-        existing = self._require(reminder_id)
-        if existing.completed_at is not None:
-            raise ValueError(f"reminder #{reminder_id} is already completed")
-        delta = timedelta(minutes=minutes, hours=hours, days=days)
-        new_due = max(existing.due_at, _now_utc()) + delta
+        """Postpone the current occurrence; a repetition keeps its rhythm."""
+        try:
+            exact = timedelta(minutes=minutes, hours=hours)
+            total = timedelta(days=days) + exact
+            _now_utc() + total
+        except OverflowError as e:
+            raise ValueError("snooze duration is too long") from e
+        if total <= timedelta(0):
+            raise ValueError("snooze requires a positive, non-zero duration")
         with self.storage.transaction() as cur:
+            existing = self._require(reminder_id)
+            if existing.completed_at is not None:
+                raise ValueError(f"reminder #{reminder_id} is already completed")
+            existing.due_at = _shift(
+                max(existing.due_at, _now_utc()), days=days, exact=exact
+            )
             cur.execute(
                 "UPDATE reminders SET due_at = ? WHERE id = ?",
-                (new_due.isoformat(), reminder_id),
+                (existing.due_at.isoformat(), reminder_id),
             )
-        existing.due_at = new_due
+            self.events.append(cur, "snoozed", "reminder", reminder_id)
         return existing
 
     def update_text(self, reminder_id: int, text: str) -> Reminder:
@@ -382,50 +675,62 @@ class ReminderService:
         Use ``recurring=None`` / ``notes=None`` to clear those fields
         explicitly. Omit a parameter to leave it unchanged.
         """
-        existing = self._require(reminder_id)
-        sets: list[str] = []
-        params: list = []
-
-        if text is not None:
-            if not text.strip():
-                raise ValueError("reminder text must not be empty")
-            sets.append("text = ?")
-            params.append(text.strip())
-            existing.text = text.strip()
-
-        if when is not None:
-            new_due = (
-                _ensure_aware(when) if isinstance(when, datetime) else parse_when(when)
-            )
-            sets.append("due_at = ?")
-            params.append(new_due.isoformat())
-            existing.due_at = new_due
-
-        if recurring is not self._SENTINEL:
-            rec = (
-                self._validate_recurring(recurring)  # type: ignore[arg-type]
-                if recurring is not None
-                else None
-            )
-            sets.append("recurring = ?")
-            params.append(rec)
-            existing.recurring = rec  # type: ignore[assignment]
-
-        if notes is not self._SENTINEL:
-            sets.append("notes = ?")
-            params.append(notes)
-            existing.notes = notes  # type: ignore[assignment]
-
-        if not sets:
-            return existing  # nothing to do
-
-        params.append(reminder_id)
         with self.storage.transaction() as cur:
+            existing = self._require(reminder_id)
+            old_rhythm = existing.recurring
+            stated = _stated_due(existing)
+            sets: list[str] = []
+            params: list = []
+
+            if text is not None:
+                if not text.strip():
+                    raise ValueError("reminder text must not be empty")
+                sets.append("text = ?")
+                params.append(text.strip())
+                existing.text = text.strip()
+
+            if when is not None:
+                stated = when if isinstance(when, datetime) else _parse_stated(when)
+                new_due = _ensure_aware(stated)
+                sets.append("due_at = ?")
+                params.append(new_due.isoformat())
+                existing.due_at = new_due
+
+            if recurring is not self._SENTINEL:
+                rec = (
+                    self._validate_recurring(recurring)  # type: ignore[arg-type]
+                    if recurring is not None
+                    else None
+                )
+                sets.append("recurring = ?")
+                params.append(rec)
+                existing.recurring = rec  # type: ignore[assignment]
+
+            if notes is not self._SENTINEL:
+                sets.append("notes = ?")
+                params.append(notes)
+                existing.notes = notes  # type: ignore[assignment]
+
+            if not sets:
+                return existing  # nothing to do
+
+            fields = [clause.split(" ", 1)[0] for clause in sets]
+            if when is not None or existing.recurring != old_rhythm:
+                # A new date or rhythm starts a new series.
+                existing.anchor_at = (
+                    _series_anchor(stated, existing.recurring) if existing.recurring else None
+                )
+                sets.append("anchor_at = ?")
+                params.append(
+                    existing.anchor_at.isoformat() if existing.anchor_at else None
+                )
+
+            params.append(reminder_id)
             cur.execute(
-                f"UPDATE reminders SET {', '.join(sets)} WHERE id = ?",
-                params,
+                f"UPDATE reminders SET {', '.join(sets)} WHERE id = ?", params
             )
-        return existing
+            self.events.append(cur, "updated", "reminder", reminder_id, fields=fields)
+            return existing
 
     def next_due(self, *, include_completed: bool = False) -> Optional[Reminder]:
         """Return the soonest-upcoming reminder, or None."""
@@ -456,12 +761,18 @@ class ReminderService:
     def delete(self, reminder_id: int) -> bool:
         with self.storage.transaction() as cur:
             cur.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self.events.append(cur, "deleted", "reminder", reminder_id)
+            return deleted
 
     def clear_completed(self) -> int:
         with self.storage.transaction() as cur:
             cur.execute("DELETE FROM reminders WHERE completed_at IS NOT NULL")
-            return cur.rowcount
+            count = cur.rowcount
+            if count:
+                self.events.append(cur, "cleared", "reminder", None, count=count)
+            return count
 
     # ---- helpers ---------------------------------------------------------- #
 
